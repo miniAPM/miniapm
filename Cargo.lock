@@ -267,6 +267,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "batch-machines"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f3e0392a894f449383ce212fd7c0f5cae2a4d25bdcf4fe648d86aa54f3f625f"
+dependencies = [
+ "feedback-machines",
+ "flow-machines",
+]
+
+[[package]]
 name = "behavior-machines"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -419,6 +429,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "budget-machines"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54e93c190838529ad4879c91d0622d4ddc2298d2f40db1854d20eb260dc52b09"
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -517,6 +533,15 @@ name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
+name = "coalesce-machines"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f843cc25a1cc33189656db5f513b97715c12c54ff93fafa68504a6b6ff37bd34"
+dependencies = [
+ "periscope-machines",
+]
 
 [[package]]
 name = "combine"
@@ -975,6 +1000,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "feedback-machines"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad3666266c28d9c001278203d4966a86e0a5be38218c7a9deb5655755a0f94ab"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -997,6 +1028,12 @@ dependencies = [
  "miniz_oxide",
  "zlib-rs",
 ]
+
+[[package]]
+name = "flow-machines"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "762c59df44265a4181afd1ee4bd1f4a0b87b954b71cbd1bb128f3cbcaaccfac4"
 
 [[package]]
 name = "fluent-uri"
@@ -1926,12 +1963,14 @@ dependencies = [
  "anyhow",
  "argon2",
  "base64 0.23.1",
+ "batch-machines",
  "chrono-machines",
  "flate2",
  "hex",
  "jiff",
  "jiff-sqlx",
  "miniapm-protocol",
+ "probabilistic-machines",
  "rama",
  "rand 0.10.3",
  "serde",
@@ -1953,6 +1992,8 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "askama",
+ "budget-machines",
+ "coalesce-machines",
  "jiff",
  "mcp-host",
  "mini-apm",
@@ -2253,6 +2294,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "periscope-machines"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1602a0bb66b4ba9529244868a2344cc39282c62c8ae4df357244adf49347bf51"
+
+[[package]]
 name = "petgraph"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2349,6 +2396,15 @@ checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
 dependencies = [
  "proc-macro2",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "probabilistic-machines"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8c9729d9005f48aafc4e75520754c7befb26146cd6cc42e3748f5e161f5cb71"
+dependencies = [
+ "sliderule-machines",
 ]
 
 [[package]]
@@ -3651,6 +3707,12 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "sliderule-machines"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1948b9304f5981d079f774b7441cb6b1d5aa3da7af54854e25a256e9fd6a049b"
 
 [[package]]
 name = "smallvec"

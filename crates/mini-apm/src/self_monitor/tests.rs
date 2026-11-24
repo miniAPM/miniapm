@@ -108,7 +108,7 @@ async fn shutdown_flushes_multiple_batches_and_rejects_late_records() -> anyhow:
     let project = project::ensure_self_project(&pool).await?;
     let (monitor, writer) = SelfMonitor::start(pool.clone(), project.id, "flush-test");
     let clone = monitor.clone();
-    for _ in 0..BATCH + 3 {
+    for _ in 0..BATCH.get() + 3 {
         monitor.trace_job("buffered", async { Ok(()) }).await?;
     }
     writer.shutdown().await?;
@@ -118,7 +118,32 @@ async fn shutdown_flushes_multiple_batches_and_rejects_late_records() -> anyhow:
         .bind(project.id)
         .fetch_one(&pool)
         .await?;
-    assert_eq!(count, i64::try_from(BATCH + 3)?);
+    assert_eq!(count, i64::from(BATCH.get() + 3));
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sparse_records_flush_without_shutdown() -> anyhow::Result<()> {
+    let pool = db::test_pool().await;
+    let project = project::ensure_self_project(&pool).await?;
+    let (monitor, writer) = SelfMonitor::start(pool.clone(), project.id, "deadline-test");
+    monitor.trace_job("sparse", async { Ok(()) }).await?;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans WHERE project_id = $1")
+                .bind(project.id)
+                .fetch_one(&pool)
+                .await?;
+            if count == 1 {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(BATCH_WAIT).await;
+        }
+    })
+    .await??;
+    writer.shutdown().await?;
     pool.close().await;
     Ok(())
 }

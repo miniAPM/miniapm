@@ -357,6 +357,64 @@ async fn long_idle_get_streams_count_but_do_not_inflate_latency() -> anyhow::Res
     let points = hourly_stats(&pool, None, 1).await?;
     assert_eq!(points[0].count, 3);
     assert_eq!(points[0].avg_ms, 15.0);
+
+    let until = Stamp::now();
+    let estimate = estimate_web_latency(&pool, None, since, until)
+        .await?
+        .expect("at least one regular web request");
+    assert_eq!(estimate.requests, 2);
+    assert!((10..=20).contains(&estimate.p50_ms));
+    assert_eq!((estimate.p95_ms, estimate.p99_ms), (20, 20));
+    assert!(
+        estimate_web_latency(&pool, Some(1), since, until)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn availability_counts_only_observed_web_roots_for_one_project() -> anyhow::Result<()> {
+    let pool = crate::db::test_pool().await;
+    let project = crate::models::project::ensure_default_project(&pool).await?;
+    let other = crate::models::project::ensure_self_project(&pool).await?;
+    let until = Stamp::now();
+    for (i, (project_id, minutes, kind, parent, status, http)) in [
+        (project.id, 1441, "web", None, 0, Some(500)),
+        (project.id, 1440, "web", None, 0, None),
+        (project.id, 60, "web", None, 0, Some(503)),
+        (project.id, 5, "web", None, 2, Some(500)),
+        (project.id, 1, "web", None, 0, Some(404)),
+        (project.id, 0, "web", None, 0, Some(500)),
+        (project.id, 1, "job", None, 2, None),
+        (project.id, 1, "web", Some("parent"), 2, None),
+        (other.id, 1, "web", None, 2, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+                end_time_unix_nano, duration_ms, name, span_category, root_span_type,
+                parent_span_id, status_code, http_status_code, happened_at)
+             VALUES ($1, 'slo', $2, 0, 1, 15.0, 'test', 'http_server', $3, $4, $5, $6, $7)",
+        )
+        .bind(project_id)
+        .bind(format!("{i:016x}"))
+        .bind(kind)
+        .bind(parent)
+        .bind(status)
+        .bind(http)
+        .bind(Stamp(until.0 - jiff::SignedDuration::from_mins(minutes)))
+        .execute(&pool)
+        .await?;
+    }
+    assert_eq!(
+        availability_counts(&pool, project.id, until)
+            .await?
+            .map(|sample| (sample.total, sample.failed)),
+        [(4, 2), (3, 2), (2, 1)]
+    );
     Ok(())
 }
 

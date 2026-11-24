@@ -43,6 +43,7 @@ const STATIC_ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
 pub struct AppState {
     pub pool: DbPool,
     pub mcp_sessions: HttpTransportSessionHandle,
+    dashboard: web::dashboard::DashboardState,
 }
 
 /// Public base URL of the collector's HTTP listener, if configured.
@@ -72,10 +73,18 @@ impl FromRef<AppState> for HttpTransportSessionHandle {
 pub fn make_app(
     pool: DbPool,
 ) -> anyhow::Result<impl Service<Request, Output = Response, Error = Infallible> + Clone> {
+    make_app_with_objectives(pool, web::dashboard::slo::Objectives::from_env()?)
+}
+
+fn make_app_with_objectives(
+    pool: DbPool,
+    objectives: web::dashboard::slo::Objectives,
+) -> anyhow::Result<impl Service<Request, Output = Response, Error = Infallible> + Clone> {
     let mcp = mcp::Endpoint::new(pool.clone())?;
     let state = AppState {
         pool,
         mcp_sessions: mcp.sessions(),
+        dashboard: web::dashboard::DashboardState::new(objectives),
     };
 
     let app = Router::new_with_state(state.clone())
@@ -101,6 +110,7 @@ pub fn make_app(
         .with_get("/traces", web::traces::index)
         .with_get("/traces/{trace_id}", web::traces::show)
         .with_get("/performance", web::performance::index)
+        .with_get("/performance/latency", web::performance::latency)
         .with_get("/deploys", web::deploys::index)
         .with_post("/projects/switch", web::projects::switch_project)
         .with_get("/projects", web::projects::index)

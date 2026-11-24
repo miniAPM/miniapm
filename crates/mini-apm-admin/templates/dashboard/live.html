@@ -34,6 +34,23 @@
         </div>
     </div>
 
+    {% if let Some(slo) = slo %}
+    <section class="card">
+        <h2>Availability SLO (24h)</h2>
+        <p>Target: {{ "{:.2}"|format(slo.target) }}% of observed web requests</p>
+        {% match slo.observed %}
+        {% when Observation::NoTraffic %}
+        <p class="empty">No observed web requests in the last 24 hours.</p>
+        {% when Observation::Unavailable %}
+        <p class="empty">Availability data unavailable.</p>
+        {% when Observation::Measured with { requests, failed, allowed, availability, budget, burn_1h, burn_5m } %}
+        <p>{{ "{:.2}"|format(availability) }}% observed availability ({{ failed }} failed / {{ requests }} total)</p>
+        <p>Error budget: {{ allowed }} failures allowed, {{ budget }}.</p>
+        <p>Burn rate: {{ burn_1h }} (1h), {{ burn_5m }} (5m).</p>
+        {% endmatch %}
+    </section>
+    {% endif %}
+
     <div class="grid-2" data-ignore-morph data-effect="drawDashboardCharts($_hourly, $_deploys)">
         {% call chart("Traffic (24h)", "trafficCanvas") %}{% endcall %}
         {% call chart("Avg Latency (24h)", "latencyCanvas") %}{% endcall %}

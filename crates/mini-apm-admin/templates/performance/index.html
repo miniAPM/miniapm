@@ -23,6 +23,7 @@ period={{ period|urlencode }}&sort={{ sort|urlencode }}{% if !search.is_empty() 
 {% block content %}
 <h1>Routes</h1>
 <p class="subtitle">{{ total_count }} route{{ total_count|pluralize }} found. Long-lived idle GET streams stay in request counts but are excluded from latency metrics.</p>
+<p><a href="/performance/latency">View 7-day web latency estimate</a></p>
 
 <div class="filter-bar">
     <div class="filter-group">

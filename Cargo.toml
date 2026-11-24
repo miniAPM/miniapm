@@ -60,6 +60,10 @@ argon2 = "0.6"
 state-machines = "0.32.1"
 throttle-machines = "0.5.0"
 chrono-machines = { version = "0.10.0", features = ["async"] }
+batch-machines = "0.8.0"
+budget-machines = "0.6.1"
+coalesce-machines = "0.8.1"
+probabilistic-machines = "0.6.0"
 
 # MCP
 mcp-host = { version = "0.19.0", features = ["http", "macros"] }

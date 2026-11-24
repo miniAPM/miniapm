@@ -5,16 +5,19 @@
 use std::convert::Infallible;
 use std::fmt::{self, Write as _};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use batch_machines::{Admission, Batch};
 use jiff::{SignedDuration, Timestamp};
 use rama::http::{Request, Response};
 use rama::{Layer, Service};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Instrument, Level, Subscriber};
 use tracing_subscriber::filter::Targets;
@@ -30,8 +33,9 @@ mod tests;
 
 /// Records buffered for the writer; beyond this, new records are dropped
 const QUEUE: usize = 1024;
-/// Most spans written in one batch
-const BATCH: usize = 256;
+/// Maximum total spans and error records staged for one flush
+const BATCH: NonZeroU32 = NonZeroU32::new(256).expect("positive batch size");
+const BATCH_WAIT: Duration = Duration::from_millis(20);
 const DATABASE_SYSTEM: &str = if cfg!(feature = "postgres") {
     "postgresql"
 } else {
@@ -291,47 +295,97 @@ async fn write(
     mut rx: mpsc::Receiver<Record>,
     mut stop: oneshot::Receiver<()>,
 ) {
+    enum Event {
+        Deadline,
+        Record(Record),
+        Drained,
+    }
+    let epoch = Instant::now();
+    let mut batch = Batch::new(BATCH, BATCH_WAIT).expect("nonzero batch wait");
+    let (mut spans, mut errors) = (Vec::new(), Vec::new());
     loop {
-        let first = tokio::select! {
+        let record = tokio::select! {
             biased;
             _ = &mut stop, if !rx.is_closed() => {
                 rx.close();
-                rx.recv().await
+                continue;
             }
-            record = rx.recv() => record,
+            () = wait_for_batch(epoch, batch.deadline()), if !rx.is_closed() => {
+                Event::Deadline
+            }
+            record = rx.recv() => record.map_or(Event::Drained, Event::Record),
         };
-        let Some(first) = first else { break };
-        let (mut spans, mut errors) = (Vec::new(), Vec::new());
-        let mut next = Some(first);
-        while let Some(record) = next {
-            match record {
-                Record::Spans(s) => spans.extend(s),
-                Record::Error(e) => errors.push(e),
+        let should_flush = match record {
+            Event::Record(Record::Spans(s)) => {
+                let mut incoming = s.into_iter();
+                while let Some(count) = NonZeroU32::new(
+                    u32::try_from(incoming.len())
+                        .unwrap_or(u32::MAX)
+                        .min(BATCH.get() - batch.pending_cost()),
+                ) {
+                    let admission = batch
+                        .push_many(epoch.elapsed(), count)
+                        .expect("span chunk fits the batch");
+                    spans.extend(incoming.by_ref().take(count.get() as usize));
+                    if let Admission::Flush(_) = admission {
+                        flush(&pool, project_id, service, &mut spans, &mut errors).await;
+                        batch.flush(epoch.elapsed()).expect("monotonic batch clock");
+                    }
+                }
+                false
             }
-            next = if spans.len() < BATCH {
-                rx.try_recv().ok()
-            } else {
-                None
-            };
+            Event::Record(Record::Error(error)) => {
+                let admission = batch.push(epoch.elapsed()).expect("room for one error");
+                errors.push(*error);
+                matches!(admission, Admission::Flush(_))
+            }
+            Event::Deadline => true,
+            Event::Drained => {
+                flush(&pool, project_id, service, &mut spans, &mut errors).await;
+                break;
+            }
+        };
+        if should_flush {
+            flush(&pool, project_id, service, &mut spans, &mut errors).await;
+            batch.flush(epoch.elapsed()).expect("monotonic batch clock");
         }
+    }
+}
 
-        if !spans.is_empty() {
-            let batch = span::OtlpTraceRequest {
-                resource_spans: vec![span::ResourceSpans {
-                    resource: Some(span::Resource {
-                        attributes: Some(vec![attribute("service.name", service)]),
-                    }),
-                    scope_spans: Some(vec![span::ScopeSpans { scope: None, spans }]),
-                }],
-            };
-            if let Err(e) = span::insert_otlp_batch(&pool, &batch, Some(project_id)).await {
-                tracing::warn!("Failed to record own spans: {}", e);
-            }
+async fn wait_for_batch(epoch: Instant, deadline: Option<Duration>) {
+    if let Some(deadline) = deadline {
+        sleep_until(epoch + deadline).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn flush(
+    pool: &DbPool,
+    project_id: i64,
+    service: &str,
+    spans: &mut Vec<span::OtlpSpan>,
+    errors: &mut Vec<IncomingError>,
+) {
+    if !spans.is_empty() {
+        let batch = span::OtlpTraceRequest {
+            resource_spans: vec![span::ResourceSpans {
+                resource: Some(span::Resource {
+                    attributes: Some(vec![attribute("service.name", service)]),
+                }),
+                scope_spans: Some(vec![span::ScopeSpans {
+                    scope: None,
+                    spans: std::mem::take(spans),
+                }]),
+            }],
+        };
+        if let Err(e) = span::insert_otlp_batch(pool, &batch, Some(project_id)).await {
+            tracing::warn!("Failed to record own spans: {}", e);
         }
-        for e in errors {
-            if let Err(e) = error::insert(&pool, &e, Some(project_id)).await {
-                tracing::warn!("Failed to record own error: {}", e);
-            }
+    }
+    for e in errors.drain(..) {
+        if let Err(e) = error::insert(pool, &e, Some(project_id)).await {
+            tracing::warn!("Failed to record own error: {}", e);
         }
     }
 }

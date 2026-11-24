@@ -1044,6 +1044,109 @@ const ROUTE_FILTER: &str = "
 
 type RouteRow = (String, String, i64, i64, f64, f64, f64, i64);
 
+/// Counts of observed web requests, using the same failure predicate as Routes.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestCounts {
+    pub total: u64,
+    pub failed: u64,
+}
+
+/// The trailing 24-hour, one-hour and five-minute windows, from one snapshot.
+pub async fn availability_counts(
+    pool: &DbPool,
+    project_id: i64,
+    until: Stamp,
+) -> anyhow::Result<[RequestCounts; 3]> {
+    let window = |minutes| {
+        until
+            .0
+            .checked_sub(jiff::SignedDuration::from_mins(minutes))
+            .map(Stamp)
+    };
+    let (day, day_failed, hour, hour_failed, recent, recent_failed): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "WITH requests AS (
+                SELECT happened_at, (status_code = 2 OR http_status_code >= 500) AS failed
+                FROM spans
+                WHERE project_id = $1 AND parent_span_id IS NULL AND root_span_type = 'web'
+                    AND happened_at >= $2 AND happened_at < $3
+            )
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE failed),
+                COUNT(*) FILTER (WHERE happened_at >= $4),
+                COUNT(*) FILTER (WHERE happened_at >= $4 AND failed),
+                COUNT(*) FILTER (WHERE happened_at >= $5),
+                COUNT(*) FILTER (WHERE happened_at >= $5 AND failed)
+            FROM requests",
+    )
+    .bind(project_id)
+    .bind(window(24 * 60)?)
+    .bind(until)
+    .bind(window(60)?)
+    .bind(window(5)?)
+    .fetch_one(pool)
+    .await?;
+    let counts = |total, failed| -> anyhow::Result<RequestCounts> {
+        Ok(RequestCounts {
+            total: u64::try_from(total)?,
+            failed: u64::try_from(failed)?,
+        })
+    };
+    Ok([
+        counts(day, day_failed)?,
+        counts(hour, hour_failed)?,
+        counts(recent, recent_failed)?,
+    ])
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LatencyEstimate {
+    pub requests: u64,
+    pub p50_ms: i64,
+    pub p95_ms: i64,
+    pub p99_ms: i64,
+}
+
+/// Stream a separate approximate report without collecting or sorting raw samples.
+pub async fn estimate_web_latency(
+    pool: &DbPool,
+    project_id: Option<i64>,
+    since: Stamp,
+    until: Stamp,
+) -> anyhow::Result<Option<LatencyEstimate>> {
+    use rama::futures::TryStreamExt as _;
+
+    let stream = backend::LONG_LIVED_STREAM;
+    let mut rows = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT duration_ms FROM spans
+         WHERE parent_span_id IS NULL AND root_span_type = 'web'
+           AND (project_id = $1 OR $1 IS NULL)
+           AND happened_at >= $2 AND happened_at < $3
+           AND NOT COALESCE({stream}, false)"
+    )))
+    .bind(project_id)
+    .bind(since)
+    .bind(until)
+    .fetch(pool);
+    let mut digest = probabilistic_machines::TDigest::new(100).expect("valid compression");
+    let mut requests = 0;
+    while let Some(duration) = rows.try_next().await? {
+        digest.add(duration)?;
+        requests += 1;
+    }
+    Ok((requests > 0).then(|| LatencyEstimate {
+        requests,
+        p50_ms: round_i64(digest.quantile(0.50)),
+        p95_ms: round_i64(digest.quantile(0.95)),
+        p99_ms: round_i64(digest.quantile(0.99)),
+    }))
+}
+
 pub async fn routes_summary(
     pool: &DbPool,
     project_id: Option<i64>,

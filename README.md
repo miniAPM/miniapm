@@ -11,6 +11,25 @@ The smallest useful APM. A self-hosted application performance monitor and error
 - **Route Performance** - P50, P95, P99 latencies with request counts and error rates
 - **N+1 Query Detection** - Automatically identifies repeated query patterns
 - **Deploy Tracking** - Correlate releases with performance changes
+- **Availability SLOs** - Opt-in per-project error budgets and burn rates
+
+### Dashboard performance and availability
+
+- The Routes page links to a separate **7-day web latency estimate** using a
+  streaming t-digest. It scans retained root web spans without sorting or
+  loading them all into memory, excludes long-lived idle GET streams, and
+  labels p50/p95/p99 as approximate. Existing dashboard, route, and MCP
+  percentiles are unchanged.
+- Set `MINI_APM_AVAILABILITY_SLOS=default=9990,checkout=9995` on the admin
+  service to track availability for those project slugs (99.90% and 99.95%).
+  Targets are integer basis points from 1 through 9999. Unlisted projects have
+  no SLO. The dashboard shows a rolling 24-hour error budget and 1-hour and
+  5-minute burn rates. An HTTP status of 500 or higher or an OpenTelemetry error
+  status marks a request failed. Counts are based on retained, observed web
+  root spans; missing telemetry is not proof of availability. There are no
+  notifications or changes to ingestion.
+- Overlapping dashboard refreshes for the same project share the in-flight
+  result within an admin process. Completed results are not cached.
 
 ## Architecture
 
@@ -75,6 +94,10 @@ process returns an error without waiting for a signal. Maintenance jobs are
 cancelled and joined before the collector closes its database pool.
 Shutdown-signal registration or reception failures use the same cleanup path
 and return an error rather than panicking or reporting a successful shutdown.
+
+The self-monitor writer groups spans and errors for flushing at 256 items or
+after 20 ms of collecting a partial batch. Collection does not wait for storage
+or guarantee a database write within 20 ms.
 
 After HTTP and maintenance stop, both binaries give the self-monitor writer up
 to five additional seconds to flush accepted telemetry before closing the pool.

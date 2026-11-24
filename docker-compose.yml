@@ -36,6 +36,7 @@ services:
       - ENABLE_USER_ACCOUNTS=true
       - SESSION_SECRET=${SESSION_SECRET:?Set SESSION_SECRET in .env (openssl rand -hex 32)}
       - MINI_APM_URL=http://localhost:3001
+      - MINI_APM_AVAILABILITY_SLOS=${MINI_APM_AVAILABILITY_SLOS:-}
       - RUST_LOG=miniapm_admin=info,mini_apm_admin=info,mini_apm=info
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3001/health"]

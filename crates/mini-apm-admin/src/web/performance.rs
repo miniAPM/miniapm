@@ -1,6 +1,8 @@
 use askama::Template;
 use mini_apm::time;
 use rama::http::service::web::extract::{Query, State};
+use rama::http::service::web::response::IntoResponse;
+use rama::http::{Response, StatusCode};
 use serde::Deserialize;
 
 use crate::template::HtmlTemplate;
@@ -66,4 +68,23 @@ pub async fn index(
         sort,
         ctx,
     })
+}
+
+#[derive(Template)]
+#[template(path = "performance/latency.html")]
+pub struct LatencyTemplate {
+    pub stats: Option<span::LatencyEstimate>,
+    pub ctx: WebProjectContext,
+}
+
+pub async fn latency(State(pool): State<DbPool>, ctx: WebProjectContext) -> Response {
+    let until = time::Stamp::now();
+    let since = time::Stamp(until.0 - jiff::SignedDuration::from_hours(7 * 24));
+    match span::estimate_web_latency(&pool, ctx.project_id(), since, until).await {
+        Ok(stats) => HtmlTemplate(LatencyTemplate { stats, ctx }).into_response(),
+        Err(error) => {
+            tracing::error!("Failed to load web latency estimate: {error:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }

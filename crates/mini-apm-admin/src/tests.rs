@@ -101,7 +101,8 @@ async fn test_pages_follow_selected_project() {
     error::insert(&pool, &only_in_other, Some(other.id))
         .await
         .unwrap();
-    let app = make_app(pool).unwrap();
+    let objectives = web::dashboard::slo::Objectives::parse("default=9990").unwrap();
+    let app = make_app_with_objectives(pool, objectives).unwrap();
 
     let page = async |uri: &str, cookie: Option<&str>| {
         let mut req = request(uri, "203.0.113.1", None);
@@ -129,6 +130,12 @@ async fn test_pages_follow_selected_project() {
             errors_page.contains("OnlyInOtherError"),
             sees_error,
             "{cookie:?}"
+        );
+        let dashboard = page("/", cookie).await;
+        assert_eq!(dashboard.contains("Availability SLO"), !sees_error);
+        assert_eq!(
+            dashboard.contains("No observed web requests in the last 24 hours."),
+            !sees_error
         );
     }
 }
@@ -218,7 +225,15 @@ async fn test_dashboard_marks_deploys_on_their_chart_hour() {
         .await
         .unwrap();
 
-    let html = html(&make_app(pool).unwrap(), "/").await;
+    let objectives = web::dashboard::slo::Objectives::parse("default=9990").unwrap();
+    let app = make_app_with_objectives(pool, objectives).unwrap();
+    let latency = html(&app, "/performance/latency").await;
+    assert!(latency.contains("These percentiles are approximate"));
+    assert!(latency.contains("1 observed request"));
+    assert!(latency.contains("Estimated p99"));
+
+    let html = html(&app, "/").await;
+    assert!(html.contains("100.00% observed availability (0 failed / 1 total)"));
     let hour = at.hour_label();
     assert!(html.contains(&format!(r#""hour":"{hour}""#)));
     assert!(html.contains(&format!(r#"data-signals:_deploys='["{hour}"]'"#)));

@@ -1,0 +1,19 @@
+{% extends "layout.html" %}
+
+{% block title %}Latency estimate - MiniAPM{% endblock %}
+
+{% block content %}
+<h1>Web latency estimate</h1>
+<p class="subtitle">Last 7 days of retained web requests, excluding long-lived idle GET streams. These percentiles are approximate.</p>
+{% if let Some(stats) = stats %}
+<p>{{ stats.requests }} observed request{{ stats.requests|pluralize }}</p>
+<div class="stats-grid">
+    <div class="stat-card"><div class="stat-value">{{ stats.p50_ms }} ms</div><div class="stat-label">Estimated p50</div></div>
+    <div class="stat-card"><div class="stat-value">{{ stats.p95_ms }} ms</div><div class="stat-label">Estimated p95</div></div>
+    <div class="stat-card"><div class="stat-value">{{ stats.p99_ms }} ms</div><div class="stat-label">Estimated p99</div></div>
+</div>
+{% else %}
+<p class="empty">No web latency data in this period.</p>
+{% endif %}
+<p><a href="/performance">Back to exact route percentiles</a></p>
+{% endblock %}
