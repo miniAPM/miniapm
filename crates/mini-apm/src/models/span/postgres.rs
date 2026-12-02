@@ -355,10 +355,15 @@ pub(super) async fn route_summary_rows(
         .await?)
 }
 
-/// CTE fragment producing `roots(trace_id, path)` for non-stream spans matching `in_paths`.
-pub(super) fn route_db_roots_cte(in_paths: &str) -> String {
+/// SQL computing per-route DB latency/count averages.
+/// Kept as a separate `db` CTE rather than joining `DISTINCT trace_id FROM roots`
+/// inside `db`: Postgres satisfies `db` in one Index Only Scan of
+/// `spans_db_project_happened` (`INCLUDE (duration_ms)`) + Hash Join (~170 ms on
+/// 800k DB spans), whereas joining `roots` inside `db` triggers a 100k-iteration
+/// Nested Loop on `spans_trace_id_span_id_happened_at_key` (>10 s on `/performance`).
+pub(super) fn route_db_stats_sql(in_paths: &str) -> String {
     format!(
-        "oversized_ids AS MATERIALIZED (
+        "WITH oversized_ids AS MATERIALIZED (
             SELECT id, happened_at
             FROM spans
             WHERE parent_span_id IS NULL
@@ -381,7 +386,19 @@ pub(super) fn route_db_roots_cte(in_paths: &str) -> String {
             JOIN spans s ON s.id = o.id AND s.happened_at = o.happened_at
             WHERE NOT {LONG_LIVED_STREAM_S}
               AND s.name {in_paths}
-        )"
+        ),
+        db AS (
+            SELECT trace_id, SUM(duration_ms) AS db_ms, COUNT(*) AS db_count
+            FROM spans
+            WHERE span_category = 'db'
+              AND ($1 IS NULL OR project_id = $1)
+              AND happened_at >= $4
+            GROUP BY trace_id
+        )
+        SELECT r.path, COALESCE(AVG(db.db_ms), 0.0), AVG(CAST(db.db_count AS DOUBLE PRECISION))
+        FROM roots r
+        JOIN db ON db.trace_id = r.trace_id
+        GROUP BY r.path"
     )
 }
 

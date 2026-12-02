@@ -275,9 +275,9 @@ pub(super) async fn route_summary_rows(
         .await?)
 }
 
-pub(super) fn route_db_roots_cte(in_paths: &str) -> String {
+pub(super) fn route_db_stats_sql(in_paths: &str) -> String {
     format!(
-        "roots AS (
+        "WITH roots AS (
             SELECT trace_id, name AS path
             FROM spans
             WHERE parent_span_id IS NULL
@@ -285,7 +285,20 @@ pub(super) fn route_db_roots_cte(in_paths: &str) -> String {
               AND happened_at >= $2
               AND NOT {LONG_LIVED_STREAM}
               AND name {in_paths}
-        )"
+        ),
+        db AS (
+            SELECT s.trace_id, SUM(s.duration_ms) AS db_ms, COUNT(*) AS db_count
+            FROM spans s
+            JOIN (SELECT DISTINCT trace_id FROM roots) r ON r.trace_id = s.trace_id
+            WHERE s.span_category = 'db'
+              AND ($1 IS NULL OR s.project_id = $1)
+              AND s.happened_at >= $4
+            GROUP BY s.trace_id
+        )
+        SELECT r.path, COALESCE(AVG(db.db_ms), 0.0), AVG(CAST(db.db_count AS DOUBLE PRECISION))
+        FROM roots r
+        JOIN db ON db.trace_id = r.trace_id
+        GROUP BY r.path"
     )
 }
 

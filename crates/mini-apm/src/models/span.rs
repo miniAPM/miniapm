@@ -1244,32 +1244,15 @@ async fn route_db_stats(
     paths: &[&str],
 ) -> anyhow::Result<HashMap<String, (i64, i64)>> {
     let in_paths = db::in_text_list(3);
-    let roots_cte = backend::route_db_roots_cte(&in_paths);
     let child_since = Stamp(since.0 - jiff::SignedDuration::from_secs(DB_CHILD_CLOCK_SKEW_SECS));
-    let rows: Vec<(String, f64, f64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        r"
-        WITH {roots_cte},
-        db AS (
-            SELECT s.trace_id, SUM(s.duration_ms) AS db_ms, COUNT(*) AS db_count
-            FROM spans s
-            JOIN (SELECT DISTINCT trace_id FROM roots) r ON r.trace_id = s.trace_id
-            WHERE s.span_category = 'db'
-              AND ($1 IS NULL OR s.project_id = $1)
-              AND s.happened_at >= $4
-            GROUP BY s.trace_id
-        )
-        SELECT r.path, COALESCE(AVG(db.db_ms), 0.0), AVG(CAST(db.db_count AS DOUBLE PRECISION))
-        FROM roots r
-        JOIN db ON db.trace_id = r.trace_id
-        GROUP BY r.path
-        "
-    )))
-    .bind(project_id)
-    .bind(since)
-    .bind(db::text_list(paths))
-    .bind(child_since)
-    .fetch_all(pool)
-    .await?;
+    let rows: Vec<(String, f64, f64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(backend::route_db_stats_sql(&in_paths)))
+            .bind(project_id)
+            .bind(since)
+            .bind(db::text_list(paths))
+            .bind(child_since)
+            .fetch_all(pool)
+            .await?;
 
     Ok(rows
         .into_iter()
