@@ -318,6 +318,7 @@ async fn test_routes_and_traces_summarize_filter_and_count() {
         models::span::routes_summary(&pool, Some(project.id), since, None, "requests", 10)
             .await
             .unwrap()
+            .0
             .into_iter()
             .map(|r| {
                 (
@@ -341,12 +342,10 @@ async fn test_routes_and_traces_summarize_filter_and_count() {
     );
 
     for (search, expected) in [(None, 2), (Some("/A"), 1), (Some("nothing"), 0)] {
-        let listed = span::routes_summary(&pool, Some(project.id), since, search, "requests", 10)
-            .await
-            .unwrap();
-        let count = span::routes_count(&pool, Some(project.id), since, search)
-            .await
-            .unwrap();
+        let (listed, count) =
+            span::routes_summary(&pool, Some(project.id), since, search, "requests", 10)
+                .await
+                .unwrap();
         assert_eq!(
             (i64::try_from(listed.len()).unwrap(), count),
             (expected, expected),

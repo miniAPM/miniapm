@@ -55,7 +55,7 @@ pub async fn index(
 
     let since = super::period_start(&period);
     let min_duration_ms: Option<f64> = min_duration.as_ref().and_then(|s| s.parse().ok());
-    let offset = (page - 1) * PAGE_SIZE;
+    let offset = (page - 1).saturating_mul(PAGE_SIZE);
 
     let (total_count, traces) = tokio::join!(
         async {

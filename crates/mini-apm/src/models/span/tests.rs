@@ -325,7 +325,7 @@ async fn latency_percentiles_use_the_nearest_rank() -> anyhow::Result<()> {
 
     let stats = latency_stats_since(&pool, None, since).await?;
     assert_eq!((stats.avg_ms, stats.p95_ms, stats.p99_ms), (17, 31, 32));
-    let routes = routes_summary(&pool, None, since, None, "requests", 10).await?;
+    let (routes, _) = routes_summary(&pool, None, since, None, "requests", 10).await?;
     let percentiles: Vec<_> = routes
         .iter()
         .map(|r| (r.path.as_str(), r.p95_ms, r.p99_ms))
@@ -345,7 +345,7 @@ async fn long_idle_get_streams_count_but_do_not_inflate_latency() -> anyhow::Res
     let stats = latency_stats_since(&pool, None, since).await?;
     assert_eq!((stats.avg_ms, stats.p95_ms, stats.p99_ms), (15, 20, 20));
 
-    let routes = routes_summary(&pool, None, since, None, "requests", 10).await?;
+    let (routes, _) = routes_summary(&pool, None, since, None, "requests", 10).await?;
     let route = routes.first().expect("MCP route summary");
     assert_eq!(route.path, "GET /mcp");
     assert_eq!((route.request_count, route.stream_count), (3, 1));
@@ -526,8 +526,8 @@ async fn seed_routes_summary_fixture(
 }
 
 #[tokio::test]
-async fn routes_summary_with_count_handles_streams_db_stats_pagination_and_empty_results()
--> anyhow::Result<()> {
+async fn routes_summary_handles_streams_db_stats_pagination_and_empty_results() -> anyhow::Result<()>
+{
     let pool = crate::db::test_pool().await;
     let project = crate::models::project::ensure_default_project(&pool).await?;
     let other = crate::models::project::ensure_self_project(&pool).await?;
@@ -535,14 +535,9 @@ async fn routes_summary_with_count_handles_streams_db_stats_pagination_and_empty
     let since = crate::time::hours_ago(1);
     seed_routes_summary_fixture(&pool, project.id, other.id, now).await?;
 
-    // Limit 1 must still report total_count = 2 for project 1 (matching routes_count)
     let (limited, total) =
-        routes_summary_with_count(&pool, Some(project.id), since, None, "requests", 1).await?;
+        routes_summary(&pool, Some(project.id), since, None, "requests", 1).await?;
     assert_eq!(total, 2);
-    assert_eq!(
-        total,
-        routes_count(&pool, Some(project.id), since, None).await?
-    );
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].path, "GET /orders");
     assert_eq!((limited[0].request_count, limited[0].stream_count), (3, 1));
@@ -555,7 +550,7 @@ async fn routes_summary_with_count_handles_streams_db_stats_pagination_and_empty
 
     // Fetch both routes and verify stream-only route stays 0ms latency with error counted
     let (all_routes, all_total) =
-        routes_summary_with_count(&pool, Some(project.id), since, None, "requests", 10).await?;
+        routes_summary(&pool, Some(project.id), since, None, "requests", 10).await?;
     assert_eq!(all_total, 2);
     let stream_only = all_routes
         .iter()
@@ -572,7 +567,7 @@ async fn routes_summary_with_count_handles_streams_db_stats_pagination_and_empty
     assert_eq!(stream_only.error_count, 1);
 
     // Non-matching search short-circuits cleanly
-    let (empty, empty_total) = routes_summary_with_count(
+    let (empty, empty_total) = routes_summary(
         &pool,
         Some(project.id),
         since,
@@ -587,7 +582,7 @@ async fn routes_summary_with_count_handles_streams_db_stats_pagination_and_empty
 }
 
 #[tokio::test]
-async fn routes_summary_with_count_supports_matching_search_all_projects_and_null_db_duration()
+async fn routes_summary_supports_matching_search_all_projects_and_null_db_duration()
 -> anyhow::Result<()> {
     let pool = crate::db::test_pool().await;
     let project = crate::models::project::ensure_default_project(&pool).await?;
@@ -633,7 +628,7 @@ async fn routes_summary_with_count_supports_matching_search_all_projects_and_nul
     .await?;
 
     // Matching search on http_url (requires heap read outside covering index) + NULL db duration
-    let (by_url, url_total) = routes_summary_with_count(
+    let (by_url, url_total) = routes_summary(
         &pool,
         Some(project.id),
         since,
@@ -648,8 +643,7 @@ async fn routes_summary_with_count_supports_matching_search_all_projects_and_nul
     assert_eq!((by_url[0].avg_db_ms, by_url[0].avg_db_count), (0, 1));
 
     // All-projects view (project_id = None) aggregates both projects cleanly
-    let (all_proj, all_total) =
-        routes_summary_with_count(&pool, None, since, None, "requests", 10).await?;
+    let (all_proj, all_total) = routes_summary(&pool, None, since, None, "requests", 10).await?;
     assert_eq!(all_total, 2);
     assert_eq!(all_proj.len(), 2);
     Ok(())
@@ -694,7 +688,7 @@ async fn null_duration_get_roots_do_not_break_or_skew_latency_samples() -> anyho
     );
 
     let (routes, total) =
-        routes_summary_with_count(&pool, Some(project.id), since, None, "requests", 10).await?;
+        routes_summary(&pool, Some(project.id), since, None, "requests", 10).await?;
     assert_eq!(total, 1);
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].request_count, 2);
@@ -712,12 +706,12 @@ async fn null_duration_get_roots_do_not_break_or_skew_latency_samples() -> anyho
 }
 
 #[tokio::test]
-async fn route_db_stats_includes_clock_skewed_child_db_spans() -> anyhow::Result<()> {
+async fn route_db_stats_follow_the_trace_across_projects_and_skewed_clocks() -> anyhow::Result<()> {
     let pool = crate::db::test_pool().await;
     let project = crate::models::project::ensure_default_project(&pool).await?;
+    let other = crate::models::project::ensure_self_project(&pool).await?;
     let since = crate::time::hours_ago(1);
     let root_ts = Stamp(since.0 + jiff::SignedDuration::from_secs(5));
-    // Child DB span timestamped 30s before `since` due to service clock skew
     let skewed_child_ts = Stamp(since.0 - jiff::SignedDuration::from_secs(30));
 
     sqlx::query(
@@ -739,12 +733,12 @@ async fn route_db_stats_includes_clock_skewed_child_db_spans() -> anyhow::Result
          VALUES ($1, 't-skew-1', '0000000000000302', '0000000000000301', 0, 1, 24.0,
             'SELECT skew', 'db', $2)",
     )
-    .bind(project.id)
+    .bind(other.id)
     .bind(skewed_child_ts)
     .execute(&pool)
     .await?;
 
-    let (routes, total) = routes_summary_with_count(
+    let (routes, total) = routes_summary(
         &pool,
         Some(project.id),
         since,
@@ -756,5 +750,45 @@ async fn route_db_stats_includes_clock_skewed_child_db_spans() -> anyhow::Result
     assert_eq!(total, 1);
     assert_eq!(routes.len(), 1);
     assert_eq!((routes[0].avg_db_ms, routes[0].avg_db_count), (24, 1));
+    Ok(())
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn root_span_queries_read_only_their_indexes() -> anyhow::Result<()> {
+    let pool = crate::db::test_pool().await;
+    let mut conn = pool.acquire().await?;
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *conn)
+        .await?;
+    let roots = backend::roots("name, status_code", SINCE, false);
+    let streams = backend::roots("name, status_code", SINCE, true);
+    for (sql, indexes) in [
+        (roots, ["spans_compact_roots", "spans_oversized_roots"]),
+        (streams, ["spans_compact_streams", "spans_oversized_roots"]),
+    ] {
+        let plan: Vec<String> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN (COSTS OFF) {sql}")))
+                .bind(Some(1_i64))
+                .bind(Stamp::now())
+                .fetch_all(&mut *conn)
+                .await?;
+        let plan = plan.join("\n");
+        for index in indexes {
+            let partitions: Vec<String> = sqlx::query_scalar(
+                "SELECT c.relname::text FROM pg_inherits i
+                 JOIN pg_class c ON c.oid = i.inhrelid
+                 WHERE i.inhparent = $1::regclass",
+            )
+            .bind(index)
+            .fetch_all(&mut *conn)
+            .await?;
+            assert!(
+                partitions.iter().any(|p| plan.contains(p.as_str())),
+                "{index} unused:\n{plan}"
+            );
+        }
+        assert!(plan.contains("Index Only Scan"), "{plan}");
+    }
     Ok(())
 }

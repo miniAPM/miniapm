@@ -1,6 +1,5 @@
 use super::{
-    LatencyStats, ROUTE_FILTER, RouteRow, SPAN_COLUMNS, SPAN_UPSERT, SpanRow, TimeSeriesPoint,
-    placeholders,
+    LatencyStats, SINCE, SPAN_COLUMNS, SPAN_UPSERT, SpanRow, TimeSeriesPoint, placeholders,
 };
 use crate::DbPool;
 use crate::db;
@@ -16,6 +15,23 @@ const LONG_LIVED_STREAM: &str = r"COALESCE((
     AND CAST(COALESCE(json_extract(attributes_json, '$.idle_ns'), '0') AS REAL)
         >= duration_ms * 950000
 ), 0)";
+
+/// `columns` of the root spans matching `filter` that are idle streams or not
+pub(super) fn roots(columns: &str, filter: &str, streams: bool) -> String {
+    let stream = if streams { "" } else { "NOT " };
+    format!(
+        "SELECT {columns} FROM spans
+         WHERE parent_span_id IS NULL AND ({filter}) AND {stream}{LONG_LIVED_STREAM}"
+    )
+}
+
+/// Non-stream root `columns` matching `filter` with a duration, fastest first
+fn timed_roots(columns: &str, filter: &str) -> String {
+    format!(
+        "SELECT * FROM ({}) r WHERE duration_ms IS NOT NULL ORDER BY duration_ms",
+        roots(columns, filter, false)
+    )
+}
 
 pub async fn hourly_stats(
     pool: &DbPool,
@@ -151,26 +167,15 @@ pub async fn latency_stats_since(
     project_id: Option<i64>,
     since: Stamp,
 ) -> anyhow::Result<LatencyStats> {
-    let values: Vec<f64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT duration_ms FROM spans
-         WHERE parent_span_id IS NULL
-           AND duration_ms IS NOT NULL
-           AND happened_at >= $1
-           AND ($2 IS NULL OR project_id = $2)
-           AND NOT {LONG_LIVED_STREAM}
-         ORDER BY duration_ms ASC"
-    )))
-    .bind(since)
-    .bind(project_id)
-    .fetch_all(pool)
-    .await?;
+    let values: Vec<f64> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(timed_roots("duration_ms", SINCE)))
+            .bind(project_id)
+            .bind(since)
+            .fetch_all(pool)
+            .await?;
 
     if values.is_empty() {
-        return Ok(LatencyStats {
-            avg_ms: 0,
-            p95_ms: 0,
-            p99_ms: 0,
-        });
+        return Ok(LatencyStats::default());
     }
 
     let avg = values.iter().sum::<f64>() / values.len() as f64;
@@ -203,18 +208,9 @@ async fn route_durations(
     paths: &[&str],
 ) -> anyhow::Result<HashMap<String, Vec<f64>>> {
     let in_paths = db::in_text_list(3);
-    let rows: Vec<(String, f64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        r"
-        SELECT name AS path, duration_ms
-        FROM spans
-        WHERE parent_span_id IS NULL
-          AND duration_ms IS NOT NULL
-          AND ($1 IS NULL OR project_id = $1)
-          AND happened_at >= $2
-          AND NOT {LONG_LIVED_STREAM}
-          AND name {in_paths}
-        ORDER BY duration_ms ASC
-        "
+    let rows: Vec<(String, f64)> = sqlx::query_as(sqlx::AssertSqlSafe(timed_roots(
+        "name, duration_ms",
+        &format!("{SINCE} AND name {in_paths}"),
     )))
     .bind(project_id)
     .bind(since)
@@ -227,79 +223,6 @@ async fn route_durations(
         durations.entry(path).or_default().push(duration);
     }
     Ok(durations)
-}
-
-pub(super) fn web_latency_durations_sql() -> String {
-    format!(
-        "SELECT duration_ms FROM spans
-         WHERE parent_span_id IS NULL AND root_span_type = 'web'
-           AND duration_ms IS NOT NULL
-           AND ($1 IS NULL OR project_id = $1)
-           AND happened_at >= $2 AND happened_at < $3
-           AND NOT {LONG_LIVED_STREAM}"
-    )
-}
-
-pub(super) async fn route_summary_rows(
-    pool: &DbPool,
-    project_id: Option<i64>,
-    since: Stamp,
-    search: Option<&str>,
-    limit: i64,
-) -> anyhow::Result<Vec<RouteRow>> {
-    let sql = format!(
-        r"
-        SELECT
-            name AS path,
-            COALESCE(http_method, 'GET') AS method,
-            COUNT(*) AS request_count,
-            SUM(CASE WHEN {LONG_LIVED_STREAM} THEN 1 ELSE 0 END) AS stream_count,
-            COALESCE(AVG(CASE WHEN NOT {LONG_LIVED_STREAM} THEN duration_ms END), 0.0) AS avg_ms,
-            COALESCE(MAX(CASE WHEN NOT {LONG_LIVED_STREAM} THEN duration_ms END), 0.0) AS max_ms,
-            COALESCE(MIN(CASE WHEN NOT {LONG_LIVED_STREAM} THEN duration_ms END), 0.0) AS min_ms,
-            SUM(CASE WHEN status_code = 2 OR http_status_code >= 500 THEN 1 ELSE 0 END) AS error_count,
-            COUNT(*) OVER () AS total_routes
-        FROM spans
-        {ROUTE_FILTER}
-        GROUP BY name, COALESCE(http_method, 'GET')
-        ORDER BY request_count DESC
-        LIMIT $4
-        "
-    );
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(project_id)
-        .bind(since)
-        .bind(search)
-        .bind(limit)
-        .fetch_all(pool)
-        .await?)
-}
-
-pub(super) fn route_db_stats_sql(in_paths: &str) -> String {
-    format!(
-        "WITH roots AS (
-            SELECT trace_id, name AS path
-            FROM spans
-            WHERE parent_span_id IS NULL
-              AND ($1 IS NULL OR project_id = $1)
-              AND happened_at >= $2
-              AND NOT {LONG_LIVED_STREAM}
-              AND name {in_paths}
-        ),
-        db AS (
-            SELECT s.trace_id, SUM(s.duration_ms) AS db_ms, COUNT(*) AS db_count
-            FROM spans s
-            JOIN (SELECT DISTINCT trace_id FROM roots) r ON r.trace_id = s.trace_id
-            WHERE s.span_category = 'db'
-              AND ($1 IS NULL OR s.project_id = $1)
-              AND s.happened_at >= $4
-            GROUP BY s.trace_id
-        )
-        SELECT r.path, COALESCE(AVG(db.db_ms), 0.0), AVG(CAST(db.db_count AS DOUBLE PRECISION))
-        FROM roots r
-        JOIN db ON db.trace_id = r.trace_id
-        GROUP BY r.path"
-    )
 }
 
 #[cfg(test)]

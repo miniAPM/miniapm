@@ -48,7 +48,7 @@ pub async fn index(
     };
 
     let (routes, total_count) =
-        span::routes_summary_with_count(&pool, project_id, since, search.as_deref(), &sort, 100)
+        span::routes_summary(&pool, project_id, since, search.as_deref(), &sort, 100)
             .await
             .inspect_err(|e| tracing::error!("Failed to load routes: {e:#}"))
             .unwrap_or_default();

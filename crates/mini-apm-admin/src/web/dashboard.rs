@@ -28,6 +28,17 @@ use slo::{Objectives, Observation, Slo};
 
 const LIVE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Dashboard reads share the pool with ingest, so only a few run at once
+static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+async fn read<T: Default>(what: &str, query: impl Future<Output = anyhow::Result<T>>) -> T {
+    let _permit = READS.acquire().await;
+    query
+        .await
+        .inspect_err(|e| tracing::error!("Failed to load {what}: {e:#}"))
+        .unwrap_or_default()
+}
+
 #[derive(Clone)]
 pub(crate) struct DashboardState {
     flights: Arc<Flights<Arc<DashboardLive>>>,
@@ -113,62 +124,38 @@ impl DashboardLive {
             deploy_hours,
             slo,
         ) = tokio::join!(
-            async {
-                span::count_since(pool, project_id, since)
-                    .await
-                    .inspect_err(|e| tracing::error!("Failed to load requests 24h: {e:#}"))
-                    .unwrap_or(0)
-            },
-            async {
+            read("requests 24h", span::count_since(pool, project_id, since)),
+            read(
+                "errors 24h",
                 models::error::count_since(pool, project_id, since)
-                    .await
-                    .inspect_err(|e| tracing::error!("Failed to load errors 24h: {e:#}"))
-                    .unwrap_or(0)
-            },
-            async {
+            ),
+            read(
+                "latency stats",
                 span::latency_stats_since(pool, project_id, since)
-                    .await
-                    .inspect_err(|e| tracing::error!("Failed to load latency stats: {e:#}"))
-                    .unwrap_or(span::LatencyStats {
-                        avg_ms: 0,
-                        p95_ms: 0,
-                        p99_ms: 0,
-                    })
-            },
-            async {
+            ),
+            read(
+                "recent errors",
                 models::error::list(pool, project_id, Some("open"), 5)
-                    .await
-                    .inspect_err(|e| tracing::error!("Failed to load recent errors: {e:#}"))
-                    .unwrap_or_default()
-            },
-            async {
+            ),
+            read(
+                "slow requests",
                 span::slow_traces(pool, project_id, 500.0, 5)
-                    .await
-                    .inspect_err(|e| tracing::error!("Failed to load slow requests: {e:#}"))
-                    .unwrap_or_default()
-            },
-            async {
-                span::hourly_stats(pool, project_id, 24)
-                    .await
-                    .inspect_err(|e| tracing::error!("Failed to load hourly stats: {e:#}"))
-                    .unwrap_or_default()
-            },
-            async {
+            ),
+            read("hourly stats", span::hourly_stats(pool, project_id, 24)),
+            read(
+                "deploys",
                 models::deploy::list_since(pool, project_id, since)
-                    .await
-                    .inspect_err(|e| tracing::error!("Failed to load deploys: {e:#}"))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|deploy| deploy.deployed_at.hour_label())
-                    .collect()
-            },
+            ),
             async {
-                match project_id.zip(objective) {
-                    Some((id, target)) => Some(Slo::load(pool, id, target).await),
-                    None => None,
-                }
+                let (id, target) = project_id.zip(objective)?;
+                let _permit = READS.acquire().await;
+                Some(Slo::load(pool, id, target).await)
             },
         );
+        let deploy_hours = deploy_hours
+            .into_iter()
+            .map(|deploy| deploy.deployed_at.hour_label())
+            .collect();
 
         Self {
             requests_24h,

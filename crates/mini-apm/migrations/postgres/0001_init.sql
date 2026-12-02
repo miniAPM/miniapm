@@ -131,11 +131,58 @@ CREATE TABLE spans (
 
 CREATE TABLE spans_default PARTITION OF spans DEFAULT;
 
+-- A root GET span is a long-lived stream when recorded idle time covers 95%
+-- of at least a minute
+CREATE FUNCTION idle_stream(http_method text, duration_ms double precision, attributes jsonb)
+RETURNS boolean
+LANGUAGE sql IMMUTABLE
+RETURN COALESCE(
+    http_method = 'GET'
+    AND duration_ms >= 60000
+    AND CASE WHEN attributes->>'idle_ns' ~ '^[0-9]+$'
+             THEN (attributes->>'idle_ns')::numeric >= duration_ms * 950000 END,
+    FALSE
+);
+
+-- Whether a root span's text fits the covering indexes, well under the
+-- B-tree tuple limit
+CREATE FUNCTION compact_root(name text, http_method text, trace_id text, root_span_type text)
+RETURNS boolean
+LANGUAGE sql IMMUTABLE
+RETURN octet_length(name) <= 1024
+   AND octet_length(trace_id) <= 128
+   AND COALESCE(octet_length(http_method) <= 64, TRUE)
+   AND COALESCE(octet_length(root_span_type) <= 32, TRUE);
+
 CREATE INDEX spans_project_id ON spans (project_id, happened_at);
 CREATE INDEX spans_happened_at ON spans USING brin (happened_at);
 CREATE INDEX spans_roots ON spans (happened_at) WHERE parent_span_id IS NULL;
+CREATE INDEX spans_roots_project ON spans (project_id, happened_at DESC)
+    WHERE parent_span_id IS NULL;
+CREATE INDEX spans_roots_duration ON spans (duration_ms DESC, happened_at DESC)
+    WHERE parent_span_id IS NULL;
+CREATE INDEX spans_roots_project_duration ON spans (project_id, duration_ms DESC, happened_at DESC)
+    WHERE parent_span_id IS NULL;
 CREATE INDEX spans_root_type ON spans (root_span_type) WHERE root_span_type IS NOT NULL;
 CREATE INDEX spans_category ON spans (span_category);
+CREATE INDEX spans_db ON spans (happened_at) INCLUDE (trace_id, duration_ms)
+    WHERE span_category = 'db';
+
+-- Root span queries read compact rows from these covering indexes and the
+-- rare oversized ones through spans_oversized_roots
+CREATE INDEX spans_compact_roots ON spans (project_id, happened_at DESC)
+    INCLUDE (root_span_type, name, http_method, duration_ms, status_code, http_status_code, trace_id)
+    WHERE parent_span_id IS NULL
+      AND compact_root(name, http_method, trace_id, root_span_type)
+      AND NOT idle_stream(http_method, duration_ms, attributes_json);
+CREATE INDEX spans_compact_streams ON spans (project_id, happened_at DESC)
+    INCLUDE (root_span_type, name, http_method, status_code, http_status_code)
+    WHERE parent_span_id IS NULL
+      AND compact_root(name, http_method, trace_id, root_span_type)
+      AND idle_stream(http_method, duration_ms, attributes_json);
+CREATE INDEX spans_oversized_roots ON spans (project_id, happened_at DESC)
+    WHERE parent_span_id IS NULL
+      AND NOT compact_root(name, http_method, trace_id, root_span_type);
 
 -- The start of each of the `hours` hours up to and including the one `until` falls in
 CREATE FUNCTION hour_buckets(until timestamptz, hours integer)
@@ -285,7 +332,8 @@ BEGIN
 END
 $$;
 
--- Per project and UTC hour totals of root spans, kept by roll_up_spans
+-- Per project and UTC hour totals of root spans, kept by roll_up_spans;
+-- timed and duration_ms leave out idle streams
 CREATE TABLE span_rollups (
     project_id BIGINT REFERENCES projects (id) ON DELETE CASCADE,
     hour TIMESTAMPTZ NOT NULL,
@@ -323,8 +371,8 @@ BEGIN
           FROM (SELECT project_id, date_trunc('hour', happened_at, 'UTC') AS hour,
                        count(*) AS requests,
                        count(*) FILTER (WHERE status_code = 2 OR http_status_code >= 500) AS errors,
-                       count(duration_ms) AS timed,
-                       coalesce(sum(duration_ms), 0) AS duration_ms
+                       count(duration_ms) FILTER (WHERE NOT idle_stream(http_method, duration_ms, attributes_json)) AS timed,
+                       coalesce(sum(duration_ms) FILTER (WHERE NOT idle_stream(http_method, duration_ms, attributes_json)), 0) AS duration_ms
                   FROM old_spans
                  WHERE parent_span_id IS NULL
                  GROUP BY 1, 2) g
@@ -336,8 +384,8 @@ BEGIN
         SELECT project_id, date_trunc('hour', happened_at, 'UTC'),
                count(*),
                count(*) FILTER (WHERE status_code = 2 OR http_status_code >= 500),
-               count(duration_ms),
-               coalesce(sum(duration_ms), 0)
+               count(duration_ms) FILTER (WHERE NOT idle_stream(http_method, duration_ms, attributes_json)),
+               coalesce(sum(duration_ms) FILTER (WHERE NOT idle_stream(http_method, duration_ms, attributes_json)), 0)
           FROM new_spans
          WHERE parent_span_id IS NULL
          GROUP BY 1, 2

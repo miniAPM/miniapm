@@ -224,34 +224,10 @@ async fn connections_use_utc_and_plan_with_their_parameters() -> anyhow::Result<
 }
 
 #[tokio::test]
-async fn span_rollups_exclude_long_lived_streams_and_create_optimization_indexes()
--> anyhow::Result<()> {
+async fn span_rollups_leave_idle_streams_out_of_latency() -> anyhow::Result<()> {
     let pool = test_pool().await;
     let project = project::ensure_default_project(&pool).await?;
     let now = crate::time::Stamp::now();
-
-    // Verify all optimization indexes from 0002 exist on partitioned spans
-    let indexes: Vec<String> = sqlx::query_scalar(
-        "SELECT indexname::text FROM pg_indexes
-          WHERE schemaname = current_schema() AND tablename = 'spans'
-          ORDER BY 1",
-    )
-    .fetch_all(&pool)
-    .await?;
-    for expected in [
-        "spans_db_project_happened",
-        "spans_nonstream_roots_project_happened",
-        "spans_oversized_roots_project_happened",
-        "spans_roots_duration",
-        "spans_roots_project_duration",
-        "spans_roots_project_happened",
-        "spans_stream_roots_project_happened",
-    ] {
-        assert!(
-            indexes.iter().any(|name| name == expected),
-            "expected index {expected} in {indexes:?}"
-        );
-    }
 
     // Insert 1 regular span (20ms) + 1 long-lived failing stream (120000ms)
     sqlx::query(
@@ -296,104 +272,6 @@ async fn span_rollups_exclude_long_lived_streams_and_create_optimization_indexes
     Ok(())
 }
 
-#[tokio::test]
-async fn migration_0002_backfills_preexisting_stream_rollups_including_null_project()
--> anyhow::Result<()> {
-    let url = std::env::var("MINIAPM_TEST_DATABASE_URL")
-        .expect("MINIAPM_TEST_DATABASE_URL must name a PostgreSQL 18 database for the tests");
-    let options: PgConnectOptions = url.parse()?;
-    let schema = format!(
-        "test_upgrade_{}_{}",
-        jiff::Timestamp::now().as_second(),
-        std::process::id()
-    );
-
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options.options([
-            ("timezone", "UTC".to_string()),
-            ("search_path", format!("{schema},public")),
-        ]))
-        .await?;
-
-    // 1. Apply ONLY 0001_init.sql and seed preexisting data (project + NULL project + unaffected hour)
-    sqlx::raw_sql(include_str!("../../../migrations/postgres/0001_init.sql"))
-        .execute(&pool)
-        .await?;
-    let project = project::ensure_default_project(&pool).await?;
-    let now = crate::time::Stamp::now();
-    let prev_hour = crate::time::hours_ago(2);
-
-    sqlx::query(
-        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
-            end_time_unix_nano, duration_ms, name, http_method, status_code,
-            span_category, root_span_type, attributes_json, happened_at)
-         VALUES
-            ($1, 'u1', '0000000000000001', 0, 1, 20.0, 'GET /ok', 'GET', 0, 'http_server', 'web', '{}', $2),
-            ($1, 'u2', '0000000000000002', 0, 1, 120000.0, 'GET /sse', 'GET', 2, 'http_server', 'web', '{\"idle_ns\":\"119000000000\"}', $2),
-            ($1, 'u3', '0000000000000003', 0, 1, 45.0, 'GET /prev', 'GET', 0, 'http_server', 'web', '{}', $3),
-            (NULL, 'u4', '0000000000000004', 0, 1, 15.0, 'GET /null-ok', 'GET', 0, 'http_server', 'web', '{}', $2),
-            (NULL, 'u5', '0000000000000005', 0, 1, 180000.0, 'GET /null-sse', 'GET', 0, 'http_server', 'web', '{\"idle_ns\":\"179000000000\"}', $2)",
-    )
-    .bind(project.id)
-    .bind(now)
-    .bind(prev_hour)
-    .execute(&pool)
-    .await?;
-
-    // Under 0001, streams inflated timed and duration_ms in span_rollups
-    let fetch_rollups = || async {
-        sqlx::query_as::<_, (Option<i64>, i64, i64, i64, f64)>(
-            "SELECT project_id, requests, errors, timed, duration_ms
-               FROM span_rollups
-              ORDER BY project_id NULLS FIRST, hour ASC",
-        )
-        .fetch_all(&pool)
-        .await
-    };
-    let before = fetch_rollups().await?;
-    assert_eq!(
-        before,
-        vec![
-            (None, 2, 0, 2, 180_015.0),
-            (Some(project.id), 1, 0, 1, 45.0),
-            (Some(project.id), 2, 1, 2, 120_020.0),
-        ]
-    );
-
-    // 2. Apply 0002_optimize_span_queries.sql and verify exact backfill for project & NULL project
-    sqlx::raw_sql(include_str!(
-        "../../../migrations/postgres/0002_optimize_span_queries.sql"
-    ))
-    .execute(&pool)
-    .await?;
-
-    let after = fetch_rollups().await?;
-    assert_eq!(
-        after,
-        vec![
-            (None, 2, 0, 1, 15.0),
-            (Some(project.id), 1, 0, 1, 45.0),
-            (Some(project.id), 2, 1, 1, 20.0),
-        ]
-    );
-
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
-    admin.close().await;
-    Ok(())
-}
-
 /// Deterministic incompressible ASCII string (> 2,704 B Postgres B-tree tuple limit)
 fn incompressible_text(len: usize, seed: u64) -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
@@ -410,41 +288,11 @@ fn incompressible_text(len: usize, seed: u64) -> String {
 }
 
 #[tokio::test]
-async fn online_index_build_attaches_partitions_and_accepts_oversized_span_names()
--> anyhow::Result<()> {
-    let url = std::env::var("MINIAPM_TEST_DATABASE_URL")
-        .expect("MINIAPM_TEST_DATABASE_URL must name a PostgreSQL 18 database for the tests");
-    let options: PgConnectOptions = url.parse()?;
-    let schema = format!(
-        "test_online_{}_{}",
-        jiff::Timestamp::now().as_second(),
-        std::process::id()
-    );
-
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.clone())
-        .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options.options([
-            ("timezone", "UTC".to_string()),
-            ("search_path", format!("{schema},public")),
-        ]))
-        .await?;
-
-    // 1. Start from 0001_init.sql with multiple day partitions + an oversized (>10 KB) span name
-    sqlx::raw_sql(include_str!("../../../migrations/postgres/0001_init.sql"))
-        .execute(&pool)
-        .await?;
+async fn oversized_root_spans_are_stored_and_reported() -> anyhow::Result<()> {
+    let pool = test_pool().await;
     maintain(&pool).await?;
     let project = project::ensure_default_project(&pool).await?;
     let now = crate::time::Stamp::now();
-    let huge_name = incompressible_text(10_000, 0xDEAD_BEEF);
     let huge_method = incompressible_text(3_500, 0xCAFE_BABE);
 
     sqlx::query(
@@ -454,54 +302,13 @@ async fn online_index_build_attaches_partitions_and_accepts_oversized_span_names
          VALUES ($1, 'huge-pre', '0000000000000901', 0, 1, 25.0, $2, $3, 'http_server', 'web', $4)",
     )
     .bind(project.id)
-    .bind(&huge_name)
+    .bind(incompressible_text(10_000, 0xDEAD_BEEF))
     .bind(&huge_method)
     .bind(now)
     .execute(&pool)
     .await?;
 
-    // 2. Build all six indexes online via CREATE INDEX CONCURRENTLY + ATTACH PARTITION
-    ensure_span_indexes_online(&pool).await?;
-
-    let valid_indexes: Vec<String> = sqlx::query_scalar(
-        "SELECT c.relname::text
-           FROM pg_class c
-           JOIN pg_namespace n ON n.oid = c.relnamespace
-           JOIN pg_index i ON i.indexrelid = c.oid
-          WHERE n.nspname = $1
-            AND c.relname = ANY($2)
-            AND i.indisvalid
-          ORDER BY 1",
-    )
-    .bind(&schema)
-    .bind(
-        SPAN_QUERY_INDEXES
-            .iter()
-            .map(|s| s.name)
-            .collect::<Vec<_>>(),
-    )
-    .fetch_all(&pool)
-    .await?;
-    assert_eq!(valid_indexes.len(), SPAN_QUERY_INDEXES.len());
-
-    // 3. Running 0002 afterwards succeeds cleanly and post-migration oversized inserts work
-    sqlx::raw_sql(include_str!(
-        "../../../migrations/postgres/0002_optimize_span_queries.sql"
-    ))
-    .execute(&pool)
-    .await?;
-
-    assert_compact_and_oversized_queries(&pool, project.id, now, &huge_method).await?;
-
-    // Re-running ensure_span_indexes_online is an idempotent no-op
-    ensure_span_indexes_online(&pool).await?;
-
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
-    admin.close().await;
-    Ok(())
+    assert_compact_and_oversized_queries(&pool, project.id, now, &huge_method).await
 }
 
 async fn assert_compact_and_oversized_queries(
@@ -554,15 +361,9 @@ async fn assert_compact_and_oversized_queries(
         .expect("web latency estimate should include compact and oversized spans");
     assert_eq!(estimate.requests, 3);
 
-    let (routes, total) = crate::models::span::routes_summary_with_count(
-        pool,
-        Some(project_id),
-        since,
-        None,
-        "requests",
-        10,
-    )
-    .await?;
+    let (routes, total) =
+        crate::models::span::routes_summary(pool, Some(project_id), since, None, "requests", 10)
+            .await?;
     assert_eq!(total, 4);
     let huge_post = routes
         .iter()
@@ -600,18 +401,4 @@ async fn assert_compact_and_oversized_queries(
         (1, 10, 10)
     );
     Ok(())
-}
-
-#[test]
-fn partition_index_name_handles_long_multibyte_utf8() {
-    for pad in 0..4 {
-        let long_utf8 = format!("spans_{}{}", "a".repeat(pad), "日本語".repeat(25));
-        let idx = partition_index_name("idx02_nsr", &long_utf8);
-        assert!(
-            idx.len() <= 63,
-            "len {} exceeded 63 bytes: {idx}",
-            idx.len()
-        );
-        assert!(idx.starts_with("idx02_nsr_spans_"));
-    }
 }

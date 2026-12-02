@@ -536,7 +536,7 @@ impl MiniApm {
             RouteSort::Db => "db",
             RouteSort::Errors => "errors",
         };
-        let routes = span::routes_summary(
+        let (routes, _) = span::routes_summary(
             &self.pool,
             project_id,
             since,

@@ -960,7 +960,7 @@ pub(crate) const fn round_i64(duration: f64) -> i64 {
     duration.round() as i64
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct LatencyStats {
     pub avg_ms: i64,
     pub p95_ms: i64,
@@ -1034,13 +1034,12 @@ pub struct RouteSummary {
     pub error_rate: f64,
 }
 
-/// Web root spans matching project `$1`, happened since `$2` and search `$3`
-const ROUTE_FILTER: &str = "
-    WHERE parent_span_id IS NULL
-      AND root_span_type = 'web'
-      AND ($1 IS NULL OR project_id = $1)
-      AND happened_at >= $2
-      AND ($3 IS NULL OR LOWER(name) LIKE '%' || LOWER($3) || '%' OR LOWER(http_url) LIKE '%' || LOWER($3) || '%')";
+/// Spans of project `$1` (any when NULL) that happened since `$2`
+const SINCE: &str = "($1 IS NULL OR project_id = $1) AND happened_at >= $2";
+
+/// Web spans matching search `$3`
+const ROUTE_FILTER: &str = "root_span_type = 'web'
+    AND ($3 IS NULL OR LOWER(name) LIKE '%' || LOWER($3) || '%' OR LOWER(http_url) LIKE '%' || LOWER($3) || '%')";
 
 type RouteRow = (String, String, i64, i64, f64, f64, f64, i64, i64);
 
@@ -1121,11 +1120,17 @@ pub async fn estimate_web_latency(
 ) -> anyhow::Result<Option<LatencyEstimate>> {
     use rama::futures::TryStreamExt as _;
 
-    let mut rows = sqlx::query_scalar(sqlx::AssertSqlSafe(backend::web_latency_durations_sql()))
-        .bind(project_id)
-        .bind(since)
-        .bind(until)
-        .fetch(pool);
+    let mut rows = sqlx::query_scalar(sqlx::AssertSqlSafe(backend::roots(
+        "duration_ms",
+        &format!(
+            "{SINCE} AND happened_at < $3 AND root_span_type = 'web' AND duration_ms IS NOT NULL"
+        ),
+        false,
+    )))
+    .bind(project_id)
+    .bind(since)
+    .bind(until)
+    .fetch(pool);
     let mut digest = probabilistic_machines::TDigest::new(100).expect("valid compression");
     let mut requests = 0;
     while let Some(duration) = rows.try_next().await? {
@@ -1140,6 +1145,7 @@ pub async fn estimate_web_latency(
     }))
 }
 
+/// The busiest `limit` routes, sorted by `sort`, and how many routes matched
 pub async fn routes_summary(
     pool: &DbPool,
     project_id: Option<i64>,
@@ -1147,21 +1153,33 @@ pub async fn routes_summary(
     search: Option<&str>,
     sort: &str,
     limit: i64,
-) -> anyhow::Result<Vec<RouteSummary>> {
-    routes_summary_with_count(pool, project_id, since, search, sort, limit)
-        .await
-        .map(|(routes, _)| routes)
-}
-
-pub async fn routes_summary_with_count(
-    pool: &DbPool,
-    project_id: Option<i64>,
-    since: Stamp,
-    search: Option<&str>,
-    sort: &str,
-    limit: i64,
 ) -> anyhow::Result<(Vec<RouteSummary>, i64)> {
-    let routes = backend::route_summary_rows(pool, project_id, since, search, limit).await?;
+    let filter = format!("{SINCE} AND {ROUTE_FILTER}");
+    let columns = "name, http_method, status_code, http_status_code";
+    let routes: Vec<RouteRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH r AS ({} UNION ALL {})
+         SELECT name, COALESCE(http_method, 'GET') AS method, COUNT(*) AS request_count,
+                SUM(stream), COALESCE(AVG(duration_ms), 0.0), COALESCE(MAX(duration_ms), 0.0),
+                COALESCE(MIN(duration_ms), 0.0),
+                SUM(CASE WHEN status_code = 2 OR http_status_code >= 500 THEN 1 ELSE 0 END),
+                COUNT(*) OVER ()
+         FROM r
+         GROUP BY name, COALESCE(http_method, 'GET')
+         ORDER BY request_count DESC
+         LIMIT $4",
+        backend::roots(
+            &format!("{columns}, duration_ms, 0 AS stream"),
+            &filter,
+            false
+        ),
+        backend::roots(&format!("{columns}, NULL, 1"), &filter, true),
+    )))
+    .bind(project_id)
+    .bind(since)
+    .bind(search)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
 
     let Some(total_count) = routes.first().map(|r| r.8) else {
         return Ok((Vec::new(), 0));
@@ -1215,28 +1233,11 @@ pub async fn routes_summary_with_count(
     Ok((result, total_count))
 }
 
-pub async fn routes_count(
-    pool: &DbPool,
-    project_id: Option<i64>,
-    since: Stamp,
-    search: Option<&str>,
-) -> anyhow::Result<i64> {
-    let sql = format!(
-        "SELECT COUNT(DISTINCT name || COALESCE(http_method, 'GET'))
-         FROM spans {ROUTE_FILTER}"
-    );
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(project_id)
-        .bind(since)
-        .bind(search)
-        .fetch_one(pool)
-        .await?)
-}
+/// How much earlier than its root a DB span may be stamped by a skewed clock
+const DB_CLOCK_SKEW: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 
-/// Service clock-skew grace window when pruning child DB span partitions
-/// relative to the root span `since` cutoff.
-const DB_CHILD_CLOCK_SKEW_SECS: i64 = 300;
-
+/// Average DB time and query count per trace of each route in `paths`,
+/// counting the DB spans of every service the trace went through
 async fn route_db_stats(
     pool: &DbPool,
     project_id: Option<i64>,
@@ -1244,15 +1245,30 @@ async fn route_db_stats(
     paths: &[&str],
 ) -> anyhow::Result<HashMap<String, (i64, i64)>> {
     let in_paths = db::in_text_list(3);
-    let child_since = Stamp(since.0 - jiff::SignedDuration::from_secs(DB_CHILD_CLOCK_SKEW_SECS));
-    let rows: Vec<(String, f64, f64)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(backend::route_db_stats_sql(&in_paths)))
-            .bind(project_id)
-            .bind(since)
-            .bind(db::text_list(paths))
-            .bind(child_since)
-            .fetch_all(pool)
-            .await?;
+    let rows: Vec<(String, f64, f64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH roots AS ({}),
+         db AS (
+             SELECT trace_id, SUM(duration_ms) AS db_ms, COUNT(*) AS db_count
+             FROM spans
+             WHERE span_category = 'db' AND happened_at >= $4
+             GROUP BY trace_id
+         )
+         SELECT roots.name, COALESCE(AVG(db.db_ms), 0.0), AVG(CAST(db.db_count AS DOUBLE PRECISION))
+         FROM roots
+         JOIN db ON db.trace_id = roots.trace_id
+         GROUP BY roots.name",
+        backend::roots(
+            "trace_id, name",
+            &format!("{SINCE} AND name {in_paths}"),
+            false
+        )
+    )))
+    .bind(project_id)
+    .bind(since)
+    .bind(db::text_list(paths))
+    .bind(Stamp(since.0 - DB_CLOCK_SKEW))
+    .fetch_all(pool)
+    .await?;
 
     Ok(rows
         .into_iter()
