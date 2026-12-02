@@ -1125,6 +1125,7 @@ pub async fn estimate_web_latency(
     let mut rows = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT duration_ms FROM spans
          WHERE parent_span_id IS NULL AND root_span_type = 'web'
+           AND duration_ms IS NOT NULL
            AND (project_id = $1 OR $1 IS NULL)
            AND happened_at >= $2 AND happened_at < $3
            AND NOT {stream}"
@@ -1308,6 +1309,10 @@ pub async fn routes_count(
         .await?)
 }
 
+/// Service clock-skew grace window when pruning child DB span partitions
+/// relative to the root span `since` cutoff.
+const DB_CHILD_CLOCK_SKEW_SECS: i64 = 300;
+
 async fn route_db_stats(
     pool: &DbPool,
     project_id: Option<i64>,
@@ -1316,30 +1321,37 @@ async fn route_db_stats(
 ) -> anyhow::Result<HashMap<String, (i64, i64)>> {
     let in_paths = db::in_text_list(3);
     let long_lived_stream = backend::LONG_LIVED_STREAM;
+    let child_since = Stamp(since.0 - jiff::SignedDuration::from_secs(DB_CHILD_CLOCK_SKEW_SECS));
     let rows: Vec<(String, f64, f64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r"
-        WITH db AS (
-            SELECT trace_id, SUM(duration_ms) AS db_ms, COUNT(*) AS db_count
+        WITH roots AS (
+            SELECT trace_id, name AS path
             FROM spans
-            WHERE span_category = 'db'
+            WHERE parent_span_id IS NULL
               AND ($1 IS NULL OR project_id = $1)
               AND happened_at >= $2
-            GROUP BY trace_id
+              AND NOT {long_lived_stream}
+              AND name {in_paths}
+        ),
+        db AS (
+            SELECT s.trace_id, SUM(s.duration_ms) AS db_ms, COUNT(*) AS db_count
+            FROM spans s
+            JOIN (SELECT DISTINCT trace_id FROM roots) r ON r.trace_id = s.trace_id
+            WHERE s.span_category = 'db'
+              AND ($1 IS NULL OR s.project_id = $1)
+              AND s.happened_at >= $4
+            GROUP BY s.trace_id
         )
-        SELECT r.name, COALESCE(AVG(db.db_ms), 0.0), AVG(CAST(db.db_count AS DOUBLE PRECISION))
-        FROM spans r
+        SELECT r.path, COALESCE(AVG(db.db_ms), 0.0), AVG(CAST(db.db_count AS DOUBLE PRECISION))
+        FROM roots r
         JOIN db ON db.trace_id = r.trace_id
-        WHERE r.parent_span_id IS NULL
-          AND ($1 IS NULL OR r.project_id = $1)
-          AND r.happened_at >= $2
-          AND NOT {long_lived_stream}
-          AND r.name {in_paths}
-        GROUP BY r.name
+        GROUP BY r.path
         "
     )))
     .bind(project_id)
     .bind(since)
     .bind(db::text_list(paths))
+    .bind(child_since)
     .fetch_all(pool)
     .await?;
 

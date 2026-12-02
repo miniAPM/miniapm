@@ -1,14 +1,16 @@
 -- Optimize PostgreSQL dashboard, routes, and traces queries on partitioned spans.
 
 -- Covering partial index for non-stream root span queries (latency stats,
--- routes summary, route percentiles, route DB stats, web latency estimates)
--- enabling Index Only Scans without fetching heap JSONB tuples.
--- Created before the rollup backfill so the SHARE lock on spans prevents
--- concurrent span writes from racing with the backfill and lets the backfill
--- locate long-lived streams through the stream index.
+-- routes summary, route percentiles, route DB stats, web latency estimates).
+-- INCLUDE keeps only small fixed-width/bounded columns (omitting unbounded OTLP
+-- `name` and `http_method` strings so large span names can never exceed
+-- PostgreSQL's B-tree tuple-size limit during migration or batch ingestion).
+-- On existing deployments, db::postgres::ensure_span_indexes_online builds and
+-- attaches partition indexes with CREATE INDEX CONCURRENTLY before this
+-- migration runs, making these IF NOT EXISTS statements instant no-ops.
 CREATE INDEX IF NOT EXISTS spans_nonstream_roots_project_happened
     ON spans (project_id, happened_at DESC)
-    INCLUDE (root_span_type, name, http_method, duration_ms, status_code, http_status_code, trace_id)
+    INCLUDE (root_span_type, duration_ms, status_code, http_status_code, trace_id)
     WHERE parent_span_id IS NULL
       AND NOT COALESCE(
           http_method = 'GET'
@@ -22,10 +24,10 @@ CREATE INDEX IF NOT EXISTS spans_nonstream_roots_project_happened
       );
 
 -- Compact partial index for long-lived stream root spans so routes summary
--- counts streams via Index Only Scan without touching non-stream rows.
+-- locates streams without scanning non-stream rows or re-evaluating JSONB.
 CREATE INDEX IF NOT EXISTS spans_stream_roots_project_happened
     ON spans (project_id, happened_at DESC)
-    INCLUDE (root_span_type, name, http_method, status_code, http_status_code)
+    INCLUDE (root_span_type, status_code, http_status_code)
     WHERE parent_span_id IS NULL
       AND COALESCE(
           http_method = 'GET'
@@ -57,6 +59,11 @@ CREATE INDEX IF NOT EXISTS spans_roots_project_duration
 CREATE INDEX IF NOT EXISTS spans_roots_duration
     ON spans (duration_ms DESC, happened_at DESC)
     WHERE parent_span_id IS NULL;
+
+-- Block concurrent span writes only for the trigger cutover + stream-only
+-- rollup backfill (the six indexes above are pre-built online via
+-- CREATE INDEX CONCURRENTLY on upgrades).
+LOCK TABLE spans IN SHARE MODE;
 
 -- Exclude long-lived GET streams (>= 60s with >= 95% recorded idle time) from
 -- rollup latency totals while keeping them in request and error counts, so

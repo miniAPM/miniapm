@@ -38,10 +38,271 @@ async fn connect(options: PgConnectOptions, max_connections: u32) -> anyhow::Res
         "MiniAPM needs PostgreSQL 18 or newer, the server runs {version}"
     );
 
+    ensure_span_indexes_online(&pool).await?;
     sqlx::migrate!("./migrations/postgres").run(&pool).await?;
     tracing::debug!("Database schema initialized");
 
     Ok(pool)
+}
+
+struct SpanIndexSpec {
+    name: &'static str,
+    short_prefix: &'static str,
+    definition: &'static str,
+}
+
+const SPAN_QUERY_INDEXES: [SpanIndexSpec; 6] = [
+    SpanIndexSpec {
+        name: "spans_nonstream_roots_project_happened",
+        short_prefix: "idx02_nsr",
+        definition: "(project_id, happened_at DESC) \
+            INCLUDE (root_span_type, duration_ms, status_code, http_status_code, trace_id) \
+            WHERE parent_span_id IS NULL \
+              AND NOT COALESCE(\
+                  http_method = 'GET' \
+                  AND duration_ms >= 60000 \
+                  AND CASE \
+                      WHEN attributes_json->>'idle_ns' ~ '^[0-9]+$' \
+                      THEN (attributes_json->>'idle_ns')::numeric >= duration_ms * 950000 \
+                      ELSE FALSE \
+                  END, \
+                  FALSE\
+              )",
+    },
+    SpanIndexSpec {
+        name: "spans_stream_roots_project_happened",
+        short_prefix: "idx02_sr",
+        definition: "(project_id, happened_at DESC) \
+            INCLUDE (root_span_type, status_code, http_status_code) \
+            WHERE parent_span_id IS NULL \
+              AND COALESCE(\
+                  http_method = 'GET' \
+                  AND duration_ms >= 60000 \
+                  AND CASE \
+                      WHEN attributes_json->>'idle_ns' ~ '^[0-9]+$' \
+                      THEN (attributes_json->>'idle_ns')::numeric >= duration_ms * 950000 \
+                      ELSE FALSE \
+                  END, \
+                  FALSE\
+              )",
+    },
+    SpanIndexSpec {
+        name: "spans_roots_project_happened",
+        short_prefix: "idx02_rph",
+        definition: "(project_id, happened_at DESC) WHERE parent_span_id IS NULL",
+    },
+    SpanIndexSpec {
+        name: "spans_db_project_happened",
+        short_prefix: "idx02_db",
+        definition: "(project_id, happened_at, trace_id) INCLUDE (duration_ms) WHERE span_category = 'db'",
+    },
+    SpanIndexSpec {
+        name: "spans_roots_project_duration",
+        short_prefix: "idx02_rpd",
+        definition: "(project_id, duration_ms DESC, happened_at DESC) WHERE parent_span_id IS NULL",
+    },
+    SpanIndexSpec {
+        name: "spans_roots_duration",
+        short_prefix: "idx02_rd",
+        definition: "(duration_ms DESC, happened_at DESC) WHERE parent_span_id IS NULL",
+    },
+];
+
+fn quote_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn partition_index_name(prefix: &str, partition: &str) -> String {
+    use std::fmt::Write as _;
+
+    let candidate = format!("{prefix}_{partition}");
+    if candidate.len() <= 63 {
+        candidate
+    } else {
+        let mut s = candidate[..54].to_string();
+        let mut h: u32 = 2_166_136_261;
+        for b in partition.bytes() {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(16_777_619);
+        }
+        let _ = write!(s, "_{h:08x}");
+        s
+    }
+}
+
+/// On upgrades from 0001 where `spans` already exists, build and attach the
+/// six 0002 partition indexes online via `CREATE INDEX CONCURRENTLY` before
+/// `sqlx::migrate!` runs so collectors can continue inserting spans while the
+/// indexes build. Fresh databases skip this and let 0002 build them on empty
+/// tables.
+pub async fn ensure_span_indexes_online(pool: &DbPool) -> anyhow::Result<()> {
+    let has_spans: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = current_schema() AND c.relname = 'spans'
+        )",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !has_spans {
+        return Ok(());
+    }
+
+    let names: Vec<&str> = SPAN_QUERY_INDEXES.iter().map(|s| s.name).collect();
+    let valid_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_index i ON i.indexrelid = c.oid
+          WHERE n.nspname = current_schema()
+            AND c.relname = ANY($1)
+            AND i.indisvalid",
+    )
+    .bind(&names)
+    .fetch_one(pool)
+    .await?;
+    if usize::try_from(valid_count).ok() == Some(SPAN_QUERY_INDEXES.len()) {
+        return Ok(());
+    }
+
+    let mut lock = JobLockConnection {
+        connection: pool.acquire().await?,
+        discard_on_drop: true,
+    };
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&mut *lock.connection)
+        .await?;
+    let lock_key = format!("{schema}.0002.indexes");
+    sqlx::query("SELECT pg_advisory_lock(hashtext('miniapm'), hashtext($1))")
+        .bind(&lock_key)
+        .execute(&mut *lock.connection)
+        .await?;
+
+    let build_result: anyhow::Result<()> = async {
+        let q_schema = quote_ident(&schema);
+        for spec in &SPAN_QUERY_INDEXES {
+            build_span_index_online(&mut lock.connection, &schema, &q_schema, spec).await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    let unlocked: bool =
+        sqlx::query_scalar("SELECT pg_advisory_unlock(hashtext('miniapm'), hashtext($1))")
+            .bind(&lock_key)
+            .fetch_one(&mut *lock.connection)
+            .await?;
+    anyhow::ensure!(
+        unlocked,
+        "Online index advisory lock was unexpectedly absent: {lock_key}"
+    );
+    lock.discard_on_drop = false;
+    build_result
+}
+
+async fn build_span_index_online(
+    conn: &mut sqlx::PgConnection,
+    schema: &str,
+    q_schema: &str,
+    spec: &SpanIndexSpec,
+) -> anyhow::Result<()> {
+    let already_valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE n.nspname = $1 AND c.relname = $2 AND i.indisvalid
+        )",
+    )
+    .bind(schema)
+    .bind(spec.name)
+    .fetch_one(&mut *conn)
+    .await?;
+    if already_valid {
+        return Ok(());
+    }
+
+    let q_parent_idx = quote_ident(spec.name);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE INDEX IF NOT EXISTS {q_parent_idx} ON ONLY {q_schema}.spans {}",
+        spec.definition
+    )))
+    .execute(&mut *conn)
+    .await?;
+
+    // Repeat once if a partition was created concurrently while building.
+    for _ in 0..2 {
+        let partitions: Vec<String> = sqlx::query_scalar(
+            "SELECT p.relname::text
+               FROM pg_inherits i
+               JOIN pg_class p ON p.oid = i.inhrelid
+               JOIN pg_class parent ON parent.oid = i.inhparent
+               JOIN pg_namespace n ON n.oid = parent.relnamespace
+              WHERE n.nspname = $1
+                AND parent.relname = 'spans'
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM pg_inherits ii
+                      JOIN pg_class parent_idx ON parent_idx.oid = ii.inhparent
+                      JOIN pg_namespace pn ON pn.oid = parent_idx.relnamespace
+                      JOIN pg_index child_idx ON child_idx.indexrelid = ii.inhrelid
+                     WHERE pn.nspname = $1
+                       AND parent_idx.relname = $2
+                       AND child_idx.indrelid = p.oid
+                       AND child_idx.indisvalid
+                )
+              ORDER BY p.relname",
+        )
+        .bind(schema)
+        .bind(spec.name)
+        .fetch_all(&mut *conn)
+        .await?;
+
+        if partitions.is_empty() {
+            break;
+        }
+
+        for part in partitions {
+            let part_idx = partition_index_name(spec.short_prefix, &part);
+            let q_part = quote_ident(&part);
+            let q_part_idx = quote_ident(&part_idx);
+
+            let stale_invalid: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    JOIN pg_index i ON i.indexrelid = c.oid
+                    WHERE n.nspname = $1 AND c.relname = $2 AND NOT i.indisvalid
+                )",
+            )
+            .bind(schema)
+            .bind(&part_idx)
+            .fetch_one(&mut *conn)
+            .await?;
+            if stale_invalid {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP INDEX CONCURRENTLY IF EXISTS {q_schema}.{q_part_idx}"
+                )))
+                .execute(&mut *conn)
+                .await?;
+            }
+
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS {q_part_idx} ON {q_schema}.{q_part} {}",
+                spec.definition
+            )))
+            .execute(&mut *conn)
+            .await?;
+
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER INDEX {q_schema}.{q_parent_idx} ATTACH PARTITION {q_schema}.{q_part_idx}"
+            )))
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// The server and database `DATABASE_URL` points at, without credentials

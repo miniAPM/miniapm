@@ -654,3 +654,107 @@ async fn routes_summary_with_count_supports_matching_search_all_projects_and_nul
     assert_eq!(all_proj.len(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn null_duration_get_roots_do_not_break_or_skew_latency_samples() -> anyhow::Result<()> {
+    let pool = crate::db::test_pool().await;
+    let project = crate::models::project::ensure_default_project(&pool).await?;
+    let now = Stamp::now();
+    let since = crate::time::hours_ago(1);
+
+    // One timed GET root (50ms) and one untimed GET root (duration_ms = NULL)
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, http_method, span_category,
+            root_span_type, happened_at)
+         VALUES
+            ($1, 't-null-1', '0000000000000201', 0, 1, 50.0, 'GET /health', 'GET', 'http_server', 'web', $2),
+            ($1, 't-null-2', '0000000000000202', 0, 1, NULL, 'GET /health', 'GET', 'http_server', 'web', $2)",
+    )
+    .bind(project.id)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+
+    let stats = latency_stats_since(&pool, Some(project.id), since).await?;
+    assert_eq!((stats.avg_ms, stats.p95_ms, stats.p99_ms), (50, 50, 50));
+
+    let until = Stamp(now.0 + jiff::SignedDuration::from_secs(60));
+    let estimate = estimate_web_latency(&pool, Some(project.id), since, until)
+        .await?
+        .expect("timed web span should produce a latency estimate");
+    assert_eq!(
+        (
+            estimate.requests,
+            estimate.p50_ms,
+            estimate.p95_ms,
+            estimate.p99_ms
+        ),
+        (1, 50, 50, 50)
+    );
+
+    let (routes, total) =
+        routes_summary_with_count(&pool, Some(project.id), since, None, "requests", 10).await?;
+    assert_eq!(total, 1);
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].request_count, 2);
+    assert_eq!(
+        (
+            routes[0].avg_ms,
+            routes[0].p95_ms,
+            routes[0].p99_ms,
+            routes[0].min_ms,
+            routes[0].max_ms
+        ),
+        (50, 50, 50, 50, 50)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_db_stats_includes_clock_skewed_child_db_spans() -> anyhow::Result<()> {
+    let pool = crate::db::test_pool().await;
+    let project = crate::models::project::ensure_default_project(&pool).await?;
+    let since = crate::time::hours_ago(1);
+    let root_ts = Stamp(since.0 + jiff::SignedDuration::from_secs(5));
+    // Child DB span timestamped 30s before `since` due to service clock skew
+    let skewed_child_ts = Stamp(since.0 - jiff::SignedDuration::from_secs(30));
+
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, http_method, span_category,
+            root_span_type, happened_at)
+         VALUES ($1, 't-skew-1', '0000000000000301', 0, 1, 80.0, 'GET /skew', 'GET',
+            'http_server', 'web', $2)",
+    )
+    .bind(project.id)
+    .bind(root_ts)
+    .execute(&pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, parent_span_id,
+            start_time_unix_nano, end_time_unix_nano, duration_ms, name,
+            span_category, happened_at)
+         VALUES ($1, 't-skew-1', '0000000000000302', '0000000000000301', 0, 1, 24.0,
+            'SELECT skew', 'db', $2)",
+    )
+    .bind(project.id)
+    .bind(skewed_child_ts)
+    .execute(&pool)
+    .await?;
+
+    let (routes, total) = routes_summary_with_count(
+        &pool,
+        Some(project.id),
+        since,
+        Some("/skew"),
+        "requests",
+        10,
+    )
+    .await?;
+    assert_eq!(total, 1);
+    assert_eq!(routes.len(), 1);
+    assert_eq!((routes[0].avg_db_ms, routes[0].avg_db_count), (24, 1));
+    Ok(())
+}

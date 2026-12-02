@@ -151,6 +151,7 @@ pub async fn latency_stats_since(
     let values: Vec<f64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT duration_ms FROM spans
          WHERE parent_span_id IS NULL
+           AND duration_ms IS NOT NULL
            AND happened_at >= $1
            AND ($2 IS NULL OR project_id = $2)
            AND NOT {LONG_LIVED_STREAM}
@@ -204,6 +205,7 @@ async fn route_durations(
         SELECT name AS path, duration_ms
         FROM spans
         WHERE parent_span_id IS NULL
+          AND duration_ms IS NOT NULL
           AND ($1 IS NULL OR project_id = $1)
           AND happened_at >= $2
           AND NOT {LONG_LIVED_STREAM}

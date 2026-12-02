@@ -392,3 +392,129 @@ async fn migration_0002_backfills_preexisting_stream_rollups_including_null_proj
     admin.close().await;
     Ok(())
 }
+
+/// Deterministic incompressible ASCII string (> 2,704 B Postgres B-tree tuple limit)
+fn incompressible_text(len: usize, seed: u64) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    let mut state = seed;
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let idx = ((state >> 58) & 63) as usize;
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+#[tokio::test]
+async fn online_index_build_attaches_partitions_and_accepts_oversized_span_names()
+-> anyhow::Result<()> {
+    let url = std::env::var("MINIAPM_TEST_DATABASE_URL")
+        .expect("MINIAPM_TEST_DATABASE_URL must name a PostgreSQL 18 database for the tests");
+    let options: PgConnectOptions = url.parse()?;
+    let schema = format!(
+        "test_online_{}_{}",
+        jiff::Timestamp::now().as_second(),
+        std::process::id()
+    );
+
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options.options([
+            ("timezone", "UTC".to_string()),
+            ("search_path", format!("{schema},public")),
+        ]))
+        .await?;
+
+    // 1. Start from 0001_init.sql with multiple day partitions + an oversized (>10 KB) span name
+    sqlx::raw_sql(include_str!("../../../migrations/postgres/0001_init.sql"))
+        .execute(&pool)
+        .await?;
+    maintain(&pool).await?;
+    let project = project::ensure_default_project(&pool).await?;
+    let now = crate::time::Stamp::now();
+    let huge_name = incompressible_text(10_000, 0xDEAD_BEEF);
+    let huge_method = incompressible_text(3_500, 0xCAFE_BABE);
+
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, http_method, span_category,
+            root_span_type, happened_at)
+         VALUES ($1, 'huge-pre', '0000000000000901', 0, 1, 25.0, $2, $3, 'http_server', 'web', $4)",
+    )
+    .bind(project.id)
+    .bind(&huge_name)
+    .bind(&huge_method)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+
+    // 2. Build all six indexes online via CREATE INDEX CONCURRENTLY + ATTACH PARTITION
+    ensure_span_indexes_online(&pool).await?;
+
+    let valid_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN pg_index i ON i.indexrelid = c.oid
+          WHERE n.nspname = $1
+            AND c.relname = ANY($2)
+            AND i.indisvalid
+          ORDER BY 1",
+    )
+    .bind(&schema)
+    .bind(
+        SPAN_QUERY_INDEXES
+            .iter()
+            .map(|s| s.name)
+            .collect::<Vec<_>>(),
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(valid_indexes.len(), SPAN_QUERY_INDEXES.len());
+
+    // 3. Running 0002 afterwards succeeds cleanly and post-migration oversized inserts work
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/postgres/0002_optimize_span_queries.sql"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let huge_name_2 = incompressible_text(10_000, 0x1234_5678);
+    let huge_stream_name = incompressible_text(10_000, 0x8765_4321);
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, http_method, span_category,
+            root_span_type, attributes_json, happened_at)
+         VALUES
+            ($1, 'huge-post', '0000000000000902', 0, 1, 30.0, $2, $3, 'http_server', 'web', '{}', $5),
+            ($1, 'huge-stream', '0000000000000903', 0, 1, 120000.0, $4, 'GET', 'http_server', 'web', '{\"idle_ns\":\"119000000000\"}', $5)",
+    )
+    .bind(project.id)
+    .bind(&huge_name_2)
+    .bind(&huge_method)
+    .bind(&huge_stream_name)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+
+    // Re-running ensure_span_indexes_online is an idempotent no-op
+    ensure_span_indexes_online(&pool).await?;
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    Ok(())
+}
