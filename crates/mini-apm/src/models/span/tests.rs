@@ -585,3 +585,72 @@ async fn routes_summary_with_count_handles_streams_db_stats_pagination_and_empty
     assert_eq!(empty_total, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn routes_summary_with_count_supports_matching_search_all_projects_and_null_db_duration()
+-> anyhow::Result<()> {
+    let pool = crate::db::test_pool().await;
+    let project = crate::models::project::ensure_default_project(&pool).await?;
+    let other = crate::models::project::ensure_self_project(&pool).await?;
+    let now = Stamp::now();
+    let since = crate::time::hours_ago(1);
+
+    // Project 1 route with distinct http_url and a DB span whose duration_ms is NULL
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, http_method, http_url,
+            span_category, root_span_type, happened_at)
+         VALUES ($1, 't-s1', '0000000000000101', 0, 1, 25.0, 'GET /checkout', 'GET',
+            'https://shop.example/checkout-flow?step=2', 'http_server', 'web', $2)",
+    )
+    .bind(project.id)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, parent_span_id,
+            start_time_unix_nano, end_time_unix_nano, duration_ms, name,
+            span_category, happened_at)
+         VALUES ($1, 't-s1', '0000000000000102', '0000000000000101', 0, 1, NULL,
+            'SELECT cart', 'db', $2)",
+    )
+    .bind(project.id)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+
+    // Project 2 route
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, http_method, http_url,
+            span_category, root_span_type, happened_at)
+         VALUES ($1, 't-s2', '0000000000000103', 0, 1, 35.0, 'POST /hooks', 'POST',
+            'https://shop.example/hooks', 'http_server', 'web', $2)",
+    )
+    .bind(other.id)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+
+    // Matching search on http_url (requires heap read outside covering index) + NULL db duration
+    let (by_url, url_total) = routes_summary_with_count(
+        &pool,
+        Some(project.id),
+        since,
+        Some("checkout-flow"),
+        "requests",
+        10,
+    )
+    .await?;
+    assert_eq!(url_total, 1);
+    assert_eq!(by_url.len(), 1);
+    assert_eq!(by_url[0].path, "GET /checkout");
+    assert_eq!((by_url[0].avg_db_ms, by_url[0].avg_db_count), (0, 1));
+
+    // All-projects view (project_id = None) aggregates both projects cleanly
+    let (all_proj, all_total) =
+        routes_summary_with_count(&pool, None, since, None, "requests", 10).await?;
+    assert_eq!(all_total, 2);
+    assert_eq!(all_proj.len(), 2);
+    Ok(())
+}

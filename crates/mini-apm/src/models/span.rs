@@ -1326,7 +1326,7 @@ async fn route_db_stats(
               AND happened_at >= $2
             GROUP BY trace_id
         )
-        SELECT r.name, AVG(db.db_ms), AVG(CAST(db.db_count AS DOUBLE PRECISION))
+        SELECT r.name, COALESCE(AVG(db.db_ms), 0.0), AVG(CAST(db.db_count AS DOUBLE PRECISION))
         FROM spans r
         JOIN db ON db.trace_id = r.trace_id
         WHERE r.parent_span_id IS NULL

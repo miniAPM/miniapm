@@ -1,5 +1,63 @@
 -- Optimize PostgreSQL dashboard, routes, and traces queries on partitioned spans.
 
+-- Covering partial index for non-stream root span queries (latency stats,
+-- routes summary, route percentiles, route DB stats, web latency estimates)
+-- enabling Index Only Scans without fetching heap JSONB tuples.
+-- Created before the rollup backfill so the SHARE lock on spans prevents
+-- concurrent span writes from racing with the backfill and lets the backfill
+-- locate long-lived streams through the stream index.
+CREATE INDEX IF NOT EXISTS spans_nonstream_roots_project_happened
+    ON spans (project_id, happened_at DESC)
+    INCLUDE (root_span_type, name, http_method, duration_ms, status_code, http_status_code, trace_id)
+    WHERE parent_span_id IS NULL
+      AND NOT COALESCE(
+          http_method = 'GET'
+          AND duration_ms >= 60000
+          AND CASE
+              WHEN attributes_json->>'idle_ns' ~ '^[0-9]+$'
+              THEN (attributes_json->>'idle_ns')::numeric >= duration_ms * 950000
+              ELSE FALSE
+          END,
+          FALSE
+      );
+
+-- Compact partial index for long-lived stream root spans so routes summary
+-- counts streams via Index Only Scan without touching non-stream rows.
+CREATE INDEX IF NOT EXISTS spans_stream_roots_project_happened
+    ON spans (project_id, happened_at DESC)
+    INCLUDE (root_span_type, name, http_method, status_code, http_status_code)
+    WHERE parent_span_id IS NULL
+      AND COALESCE(
+          http_method = 'GET'
+          AND duration_ms >= 60000
+          AND CASE
+              WHEN attributes_json->>'idle_ns' ~ '^[0-9]+$'
+              THEN (attributes_json->>'idle_ns')::numeric >= duration_ms * 950000
+              ELSE FALSE
+          END,
+          FALSE
+      );
+
+-- Narrow partial index for project-scoped root trace listing and counts.
+CREATE INDEX IF NOT EXISTS spans_roots_project_happened
+    ON spans (project_id, happened_at DESC)
+    WHERE parent_span_id IS NULL;
+
+-- Covering partial index for route_db_stats partition-pruned DB span rollups.
+CREATE INDEX IF NOT EXISTS spans_db_project_happened
+    ON spans (project_id, happened_at, trace_id)
+    INCLUDE (duration_ms)
+    WHERE span_category = 'db';
+
+-- Partial indexes for slow_traces and duration-sorted trace listing.
+CREATE INDEX IF NOT EXISTS spans_roots_project_duration
+    ON spans (project_id, duration_ms DESC, happened_at DESC)
+    WHERE parent_span_id IS NULL;
+
+CREATE INDEX IF NOT EXISTS spans_roots_duration
+    ON spans (duration_ms DESC, happened_at DESC)
+    WHERE parent_span_id IS NULL;
+
 -- Exclude long-lived GET streams (>= 60s with >= 95% recorded idle time) from
 -- rollup latency totals while keeping them in request and error counts, so
 -- hourly_stats can read span_rollups directly.
@@ -156,58 +214,3 @@ UPDATE span_rollups r
   FROM recomputed c
  WHERE r.project_id IS NOT DISTINCT FROM c.project_id
    AND r.hour = c.hour;
-
--- Covering partial index for non-stream root span queries (latency stats,
--- routes summary, route percentiles, route DB stats, web latency estimates)
--- enabling Index Only Scans without fetching heap JSONB tuples.
-CREATE INDEX IF NOT EXISTS spans_nonstream_roots_project_happened
-    ON spans (project_id, happened_at DESC)
-    INCLUDE (root_span_type, name, http_method, duration_ms, status_code, http_status_code, trace_id)
-    WHERE parent_span_id IS NULL
-      AND NOT COALESCE(
-          http_method = 'GET'
-          AND duration_ms >= 60000
-          AND CASE
-              WHEN attributes_json->>'idle_ns' ~ '^[0-9]+$'
-              THEN (attributes_json->>'idle_ns')::numeric >= duration_ms * 950000
-              ELSE FALSE
-          END,
-          FALSE
-      );
-
--- Compact partial index for long-lived stream root spans so routes summary
--- counts streams via Index Only Scan without touching non-stream rows.
-CREATE INDEX IF NOT EXISTS spans_stream_roots_project_happened
-    ON spans (project_id, happened_at DESC)
-    INCLUDE (root_span_type, name, http_method, status_code, http_status_code)
-    WHERE parent_span_id IS NULL
-      AND COALESCE(
-          http_method = 'GET'
-          AND duration_ms >= 60000
-          AND CASE
-              WHEN attributes_json->>'idle_ns' ~ '^[0-9]+$'
-              THEN (attributes_json->>'idle_ns')::numeric >= duration_ms * 950000
-              ELSE FALSE
-          END,
-          FALSE
-      );
-
--- Narrow partial index for project-scoped root trace listing and counts.
-CREATE INDEX IF NOT EXISTS spans_roots_project_happened
-    ON spans (project_id, happened_at DESC)
-    WHERE parent_span_id IS NULL;
-
--- Covering partial index for route_db_stats partition-pruned DB span rollups.
-CREATE INDEX IF NOT EXISTS spans_db_project_happened
-    ON spans (project_id, happened_at, trace_id)
-    INCLUDE (duration_ms)
-    WHERE span_category = 'db';
-
--- Partial indexes for slow_traces and duration-sorted trace listing.
-CREATE INDEX IF NOT EXISTS spans_roots_project_duration
-    ON spans (project_id, duration_ms DESC, happened_at DESC)
-    WHERE parent_span_id IS NULL;
-
-CREATE INDEX IF NOT EXISTS spans_roots_duration
-    ON spans (duration_ms DESC, happened_at DESC)
-    WHERE parent_span_id IS NULL;

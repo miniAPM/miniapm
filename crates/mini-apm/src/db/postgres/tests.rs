@@ -294,3 +294,101 @@ async fn span_rollups_exclude_long_lived_streams_and_create_optimization_indexes
 
     Ok(())
 }
+
+#[tokio::test]
+async fn migration_0002_backfills_preexisting_stream_rollups_including_null_project()
+-> anyhow::Result<()> {
+    let url = std::env::var("MINIAPM_TEST_DATABASE_URL")
+        .expect("MINIAPM_TEST_DATABASE_URL must name a PostgreSQL 18 database for the tests");
+    let options: PgConnectOptions = url.parse()?;
+    let schema = format!(
+        "test_upgrade_{}_{}",
+        jiff::Timestamp::now().as_second(),
+        std::process::id()
+    );
+
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options.options([
+            ("timezone", "UTC".to_string()),
+            ("search_path", format!("{schema},public")),
+        ]))
+        .await?;
+
+    // 1. Apply ONLY 0001_init.sql and seed preexisting data (project + NULL project + unaffected hour)
+    sqlx::raw_sql(include_str!("../../../migrations/postgres/0001_init.sql"))
+        .execute(&pool)
+        .await?;
+    let project = project::ensure_default_project(&pool).await?;
+    let now = crate::time::Stamp::now();
+    let prev_hour = crate::time::hours_ago(2);
+
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, http_method, status_code,
+            span_category, root_span_type, attributes_json, happened_at)
+         VALUES
+            ($1, 'u1', '0000000000000001', 0, 1, 20.0, 'GET /ok', 'GET', 0, 'http_server', 'web', '{}', $2),
+            ($1, 'u2', '0000000000000002', 0, 1, 120000.0, 'GET /sse', 'GET', 2, 'http_server', 'web', '{\"idle_ns\":\"119000000000\"}', $2),
+            ($1, 'u3', '0000000000000003', 0, 1, 45.0, 'GET /prev', 'GET', 0, 'http_server', 'web', '{}', $3),
+            (NULL, 'u4', '0000000000000004', 0, 1, 15.0, 'GET /null-ok', 'GET', 0, 'http_server', 'web', '{}', $2),
+            (NULL, 'u5', '0000000000000005', 0, 1, 180000.0, 'GET /null-sse', 'GET', 0, 'http_server', 'web', '{\"idle_ns\":\"179000000000\"}', $2)",
+    )
+    .bind(project.id)
+    .bind(now)
+    .bind(prev_hour)
+    .execute(&pool)
+    .await?;
+
+    // Under 0001, streams inflated timed and duration_ms in span_rollups
+    let fetch_rollups = || async {
+        sqlx::query_as::<_, (Option<i64>, i64, i64, i64, f64)>(
+            "SELECT project_id, requests, errors, timed, duration_ms
+               FROM span_rollups
+              ORDER BY project_id NULLS FIRST, hour ASC",
+        )
+        .fetch_all(&pool)
+        .await
+    };
+    let before = fetch_rollups().await?;
+    assert_eq!(
+        before,
+        vec![
+            (None, 2, 0, 2, 180_015.0),
+            (Some(project.id), 1, 0, 1, 45.0),
+            (Some(project.id), 2, 1, 2, 120_020.0),
+        ]
+    );
+
+    // 2. Apply 0002_optimize_span_queries.sql and verify exact backfill for project & NULL project
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/postgres/0002_optimize_span_queries.sql"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let after = fetch_rollups().await?;
+    assert_eq!(
+        after,
+        vec![
+            (None, 2, 0, 1, 15.0),
+            (Some(project.id), 1, 0, 1, 45.0),
+            (Some(project.id), 2, 1, 1, 20.0),
+        ]
+    );
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    admin.close().await;
+    Ok(())
+}
