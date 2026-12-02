@@ -103,45 +103,72 @@ impl DashboardLive {
     ) -> Self {
         let since = time::hours_ago(24);
 
-        let requests_24h = span::count_since(pool, project_id, since)
-            .await
-            .inspect_err(|e| tracing::error!("Failed to load requests 24h: {e:#}"))
-            .unwrap_or(0);
-        let errors_24h = models::error::count_since(pool, project_id, since)
-            .await
-            .inspect_err(|e| tracing::error!("Failed to load errors 24h: {e:#}"))
-            .unwrap_or(0);
-        let latency_stats = span::latency_stats_since(pool, project_id, since)
-            .await
-            .inspect_err(|e| tracing::error!("Failed to load latency stats: {e:#}"))
-            .unwrap_or(span::LatencyStats {
-                avg_ms: 0,
-                p95_ms: 0,
-                p99_ms: 0,
-            });
-        let recent_errors = models::error::list(pool, project_id, Some("open"), 5)
-            .await
-            .inspect_err(|e| tracing::error!("Failed to load recent errors: {e:#}"))
-            .unwrap_or_default();
-        let slow_requests = span::slow_traces(pool, project_id, 500.0, 5)
-            .await
-            .inspect_err(|e| tracing::error!("Failed to load slow requests: {e:#}"))
-            .unwrap_or_default();
-        let hourly_stats = span::hourly_stats(pool, project_id, 24)
-            .await
-            .inspect_err(|e| tracing::error!("Failed to load hourly stats: {e:#}"))
-            .unwrap_or_default();
-        let deploy_hours = models::deploy::list_since(pool, project_id, since)
-            .await
-            .inspect_err(|e| tracing::error!("Failed to load deploys: {e:#}"))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|deploy| deploy.deployed_at.hour_label())
-            .collect();
-        let slo = match project_id.zip(objective) {
-            Some((id, target)) => Some(Slo::load(pool, id, target).await),
-            None => None,
-        };
+        let (
+            requests_24h,
+            errors_24h,
+            latency_stats,
+            recent_errors,
+            slow_requests,
+            hourly_stats,
+            deploy_hours,
+            slo,
+        ) = tokio::join!(
+            async {
+                span::count_since(pool, project_id, since)
+                    .await
+                    .inspect_err(|e| tracing::error!("Failed to load requests 24h: {e:#}"))
+                    .unwrap_or(0)
+            },
+            async {
+                models::error::count_since(pool, project_id, since)
+                    .await
+                    .inspect_err(|e| tracing::error!("Failed to load errors 24h: {e:#}"))
+                    .unwrap_or(0)
+            },
+            async {
+                span::latency_stats_since(pool, project_id, since)
+                    .await
+                    .inspect_err(|e| tracing::error!("Failed to load latency stats: {e:#}"))
+                    .unwrap_or(span::LatencyStats {
+                        avg_ms: 0,
+                        p95_ms: 0,
+                        p99_ms: 0,
+                    })
+            },
+            async {
+                models::error::list(pool, project_id, Some("open"), 5)
+                    .await
+                    .inspect_err(|e| tracing::error!("Failed to load recent errors: {e:#}"))
+                    .unwrap_or_default()
+            },
+            async {
+                span::slow_traces(pool, project_id, 500.0, 5)
+                    .await
+                    .inspect_err(|e| tracing::error!("Failed to load slow requests: {e:#}"))
+                    .unwrap_or_default()
+            },
+            async {
+                span::hourly_stats(pool, project_id, 24)
+                    .await
+                    .inspect_err(|e| tracing::error!("Failed to load hourly stats: {e:#}"))
+                    .unwrap_or_default()
+            },
+            async {
+                models::deploy::list_since(pool, project_id, since)
+                    .await
+                    .inspect_err(|e| tracing::error!("Failed to load deploys: {e:#}"))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|deploy| deploy.deployed_at.hour_label())
+                    .collect()
+            },
+            async {
+                match project_id.zip(objective) {
+                    Some((id, target)) => Some(Slo::load(pool, id, target).await),
+                    None => None,
+                }
+            },
+        );
 
         Self {
             requests_24h,

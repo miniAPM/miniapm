@@ -437,3 +437,151 @@ async fn trace_detail_nests_spans_under_their_parents() -> anyhow::Result<()> {
     assert_eq!(trace.root_span.map(|s| s.span_id), Some(id(1)));
     Ok(())
 }
+
+async fn seed_routes_summary_fixture(
+    pool: &DbPool,
+    project_id: i64,
+    other_id: i64,
+    now: Stamp,
+) -> anyhow::Result<()> {
+    // Project 1, route A: 2 regular web requests (with DB spans) + 1 long-lived stream
+    for (trace_id, span_id, duration_ms, long_idle) in [
+        ("t-a1", "0000000000000001", 40.0, false),
+        ("t-a2", "0000000000000002", 60.0, false),
+        ("t-a3", "0000000000000003", 4_981_536.346, true),
+    ] {
+        let query = if long_idle {
+            "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+                end_time_unix_nano, duration_ms, name, http_method, span_category,
+                root_span_type, attributes_json, happened_at)
+             VALUES ($1, $2, $3, 0, 1, $4, 'GET /orders', 'GET', 'http_server', 'web',
+                '{\"idle_ns\":\"4981533304459\",\"busy_ns\":\"3043635\"}', $5)"
+        } else {
+            "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+                end_time_unix_nano, duration_ms, name, http_method, span_category,
+                root_span_type, attributes_json, happened_at)
+             VALUES ($1, $2, $3, 0, 1, $4, 'GET /orders', 'GET', 'http_server', 'web', '{}', $5)"
+        };
+        sqlx::query(query)
+            .bind(project_id)
+            .bind(trace_id)
+            .bind(span_id)
+            .bind(duration_ms)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+
+    // DB spans: t-a1 has 2 queries (10 + 20 = 30ms), t-a2 has 1 query (10ms),
+    // t-a3 (long-lived stream) has a huge DB span that must be excluded from route DB avg.
+    for (trace_id, span_id, parent_id, duration_ms) in [
+        ("t-a1", "0000000000000011", "0000000000000001", 10.0),
+        ("t-a1", "0000000000000012", "0000000000000001", 20.0),
+        ("t-a2", "0000000000000021", "0000000000000002", 10.0),
+        ("t-a3", "0000000000000031", "0000000000000003", 9_999.0),
+    ] {
+        sqlx::query(
+            "INSERT INTO spans (project_id, trace_id, span_id, parent_span_id,
+                start_time_unix_nano, end_time_unix_nano, duration_ms, name,
+                span_category, happened_at)
+             VALUES ($1, $2, $3, $4, 0, 1, $5, 'SELECT orders', 'db', $6)",
+        )
+        .bind(project_id)
+        .bind(trace_id)
+        .bind(span_id)
+        .bind(parent_id)
+        .bind(duration_ms)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+
+    // Project 1, route B: stream-only failing route (tests timed_count == 0 branch)
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, http_method, status_code,
+            span_category, root_span_type, attributes_json, happened_at)
+         VALUES ($1, 't-b1', '0000000000000004', 0, 1, 120000.0, 'GET /events', 'GET', 2,
+            'http_server', 'web', '{\"idle_ns\":\"119000000000\"}', $2)",
+    )
+    .bind(project_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+
+    // Project 2: unrelated project route must not leak into project 1
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, http_method, span_category,
+            root_span_type, happened_at)
+         VALUES ($1, 't-other', '0000000000000005', 0, 1, 500.0, 'GET /orders', 'GET',
+            'http_server', 'web', $2)",
+    )
+    .bind(other_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn routes_summary_with_count_handles_streams_db_stats_pagination_and_empty_results()
+-> anyhow::Result<()> {
+    let pool = crate::db::test_pool().await;
+    let project = crate::models::project::ensure_default_project(&pool).await?;
+    let other = crate::models::project::ensure_self_project(&pool).await?;
+    let now = Stamp::now();
+    let since = crate::time::hours_ago(1);
+    seed_routes_summary_fixture(&pool, project.id, other.id, now).await?;
+
+    // Limit 1 must still report total_count = 2 for project 1 (matching routes_count)
+    let (limited, total) =
+        routes_summary_with_count(&pool, Some(project.id), since, None, "requests", 1).await?;
+    assert_eq!(total, 2);
+    assert_eq!(
+        total,
+        routes_count(&pool, Some(project.id), since, None).await?
+    );
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].path, "GET /orders");
+    assert_eq!((limited[0].request_count, limited[0].stream_count), (3, 1));
+    assert_eq!(
+        (limited[0].avg_ms, limited[0].min_ms, limited[0].max_ms),
+        (50, 40, 60)
+    );
+    // Regular traces t-a1 (30ms, 2 queries) and t-a2 (10ms, 1 query) => avg 20ms, avg 1.5 -> 2
+    assert_eq!((limited[0].avg_db_ms, limited[0].avg_db_count), (20, 2));
+
+    // Fetch both routes and verify stream-only route stays 0ms latency with error counted
+    let (all_routes, all_total) =
+        routes_summary_with_count(&pool, Some(project.id), since, None, "requests", 10).await?;
+    assert_eq!(all_total, 2);
+    let stream_only = all_routes
+        .iter()
+        .find(|r| r.path == "GET /events")
+        .expect("stream-only route");
+    assert_eq!(
+        (stream_only.request_count, stream_only.stream_count),
+        (1, 1)
+    );
+    assert_eq!(
+        (stream_only.avg_ms, stream_only.min_ms, stream_only.max_ms),
+        (0, 0, 0)
+    );
+    assert_eq!(stream_only.error_count, 1);
+
+    // Non-matching search short-circuits cleanly
+    let (empty, empty_total) = routes_summary_with_count(
+        &pool,
+        Some(project.id),
+        since,
+        Some("/no-such-route"),
+        "requests",
+        10,
+    )
+    .await?;
+    assert!(empty.is_empty());
+    assert_eq!(empty_total, 0);
+    Ok(())
+}

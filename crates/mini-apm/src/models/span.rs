@@ -1042,7 +1042,7 @@ const ROUTE_FILTER: &str = "
       AND happened_at >= $2
       AND ($3 IS NULL OR LOWER(name) LIKE '%' || LOWER($3) || '%' OR LOWER(http_url) LIKE '%' || LOWER($3) || '%')";
 
-type RouteRow = (String, String, i64, i64, f64, f64, f64, i64);
+type RouteRow = (String, String, i64, i64, f64, f64, f64, i64, i64);
 
 /// Counts of observed web requests, using the same failure predicate as Routes.
 #[derive(Debug, Clone, Copy)]
@@ -1127,7 +1127,7 @@ pub async fn estimate_web_latency(
          WHERE parent_span_id IS NULL AND root_span_type = 'web'
            AND (project_id = $1 OR $1 IS NULL)
            AND happened_at >= $2 AND happened_at < $3
-           AND NOT COALESCE({stream}, false)"
+           AND NOT {stream}"
     )))
     .bind(project_id)
     .bind(since)
@@ -1155,40 +1155,103 @@ pub async fn routes_summary(
     sort: &str,
     limit: i64,
 ) -> anyhow::Result<Vec<RouteSummary>> {
-    // Get unique routes with basic stats
+    routes_summary_with_count(pool, project_id, since, search, sort, limit)
+        .await
+        .map(|(routes, _)| routes)
+}
+
+async fn route_summary_rows(
+    pool: &DbPool,
+    project_id: Option<i64>,
+    since: Stamp,
+    search: Option<&str>,
+    limit: i64,
+) -> anyhow::Result<Vec<RouteRow>> {
+    // Splitting non-streams and streams into two branches lets Postgres
+    // satisfy both sides via partial Index Only Scans without fetching JSONB.
     let long_lived_stream = backend::LONG_LIVED_STREAM;
-    let routes: Vec<RouteRow> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let sql = format!(
         r"
+        WITH combined AS (
+            SELECT
+                name AS path,
+                COALESCE(http_method, 'GET') AS method,
+                COUNT(*) AS request_count,
+                CAST(0 AS BIGINT) AS stream_count,
+                COUNT(duration_ms) AS timed_count,
+                COALESCE(SUM(duration_ms), 0.0) AS sum_ms,
+                MAX(duration_ms) AS max_ms,
+                MIN(duration_ms) AS min_ms,
+                SUM(CASE WHEN status_code = 2 OR http_status_code >= 500 THEN 1 ELSE 0 END) AS error_count
+            FROM spans
+            {ROUTE_FILTER}
+              AND NOT {long_lived_stream}
+            GROUP BY name, COALESCE(http_method, 'GET')
+            UNION ALL
+            SELECT
+                name AS path,
+                COALESCE(http_method, 'GET') AS method,
+                COUNT(*) AS request_count,
+                COUNT(*) AS stream_count,
+                CAST(0 AS BIGINT) AS timed_count,
+                CAST(0.0 AS DOUBLE PRECISION) AS sum_ms,
+                CAST(NULL AS DOUBLE PRECISION) AS max_ms,
+                CAST(NULL AS DOUBLE PRECISION) AS min_ms,
+                SUM(CASE WHEN status_code = 2 OR http_status_code >= 500 THEN 1 ELSE 0 END) AS error_count
+            FROM spans
+            {ROUTE_FILTER}
+              AND {long_lived_stream}
+            GROUP BY name, COALESCE(http_method, 'GET')
+        )
         SELECT
-            name AS path,
-            COALESCE(http_method, 'GET') as method,
-            COUNT(*) as request_count,
-            SUM(CASE WHEN {long_lived_stream} THEN 1 ELSE 0 END) as stream_count,
-            COALESCE(AVG(CASE WHEN NOT {long_lived_stream} THEN duration_ms END), 0) as avg_ms,
-            COALESCE(MAX(CASE WHEN NOT {long_lived_stream} THEN duration_ms END), 0) as max_ms,
-            COALESCE(MIN(CASE WHEN NOT {long_lived_stream} THEN duration_ms END), 0) as min_ms,
-            SUM(CASE WHEN status_code = 2 OR http_status_code >= 500 THEN 1 ELSE 0 END) as error_count
-        FROM spans
-        {ROUTE_FILTER}
-        GROUP BY name, COALESCE(http_method, 'GET')
+            path,
+            method,
+            CAST(SUM(request_count) AS BIGINT) AS request_count,
+            CAST(SUM(stream_count) AS BIGINT) AS stream_count,
+            COALESCE(SUM(sum_ms) / NULLIF(SUM(timed_count), 0), 0.0) AS avg_ms,
+            COALESCE(MAX(max_ms), 0.0) AS max_ms,
+            COALESCE(MIN(min_ms), 0.0) AS min_ms,
+            CAST(SUM(error_count) AS BIGINT) AS error_count,
+            COUNT(*) OVER () AS total_routes
+        FROM combined
+        GROUP BY path, method
         ORDER BY request_count DESC
         LIMIT $4
         "
-    )))
-    .bind(project_id)
-    .bind(since)
-    .bind(search)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(since)
+        .bind(search)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?)
+}
+
+pub async fn routes_summary_with_count(
+    pool: &DbPool,
+    project_id: Option<i64>,
+    since: Stamp,
+    search: Option<&str>,
+    sort: &str,
+    limit: i64,
+) -> anyhow::Result<(Vec<RouteSummary>, i64)> {
+    let routes = route_summary_rows(pool, project_id, since, search, limit).await?;
+
+    let Some(total_count) = routes.first().map(|r| r.8) else {
+        return Ok((Vec::new(), 0));
+    };
 
     let paths: Vec<&str> = routes.iter().map(|r| r.0.as_str()).collect();
-    let percentiles = backend::route_percentiles(pool, project_id, since, &paths).await?;
-    let db_stats = route_db_stats(pool, project_id, since, &paths).await?;
+    let (percentiles, db_stats) = tokio::try_join!(
+        backend::route_percentiles(pool, project_id, since, &paths),
+        route_db_stats(pool, project_id, since, &paths),
+    )?;
 
-    let mut result = Vec::new();
-    for (path, method, request_count, stream_count, avg_ms, max_ms, min_ms, error_count) in routes {
+    let mut result = Vec::with_capacity(routes.len());
+    for (path, method, request_count, stream_count, avg_ms, max_ms, min_ms, error_count, _) in
+        routes
+    {
         let (p95, p99) = percentiles.get(&path).copied().unwrap_or((0, 0));
         let (avg_db_ms, avg_db_count) = db_stats.get(&path).copied().unwrap_or((0, 0));
         let error_rate = if request_count > 0 {
@@ -1224,7 +1287,7 @@ pub async fn routes_summary(
         _ => {} // default: already sorted by request_count
     }
 
-    Ok(result)
+    Ok((result, total_count))
 }
 
 pub async fn routes_count(
@@ -1255,26 +1318,23 @@ async fn route_db_stats(
     let long_lived_stream = backend::LONG_LIVED_STREAM;
     let rows: Vec<(String, f64, f64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r"
-        WITH roots AS (
-            SELECT trace_id, name AS path
+        WITH db AS (
+            SELECT trace_id, SUM(duration_ms) AS db_ms, COUNT(*) AS db_count
             FROM spans
-            WHERE parent_span_id IS NULL
+            WHERE span_category = 'db'
               AND ($1 IS NULL OR project_id = $1)
               AND happened_at >= $2
-              AND NOT {long_lived_stream}
-              AND name {in_paths}
-        ),
-        db AS (
-            SELECT s.trace_id, SUM(s.duration_ms) AS db_ms, COUNT(*) AS db_count
-            FROM spans s
-            JOIN (SELECT DISTINCT trace_id FROM roots) r ON r.trace_id = s.trace_id
-            WHERE s.span_category = 'db'
-            GROUP BY s.trace_id
+            GROUP BY trace_id
         )
-        SELECT roots.path, AVG(db.db_ms), AVG(CAST(db.db_count AS DOUBLE PRECISION))
-        FROM roots
-        JOIN db ON db.trace_id = roots.trace_id
-        GROUP BY roots.path
+        SELECT r.name, AVG(db.db_ms), AVG(CAST(db.db_count AS DOUBLE PRECISION))
+        FROM spans r
+        JOIN db ON db.trace_id = r.trace_id
+        WHERE r.parent_span_id IS NULL
+          AND ($1 IS NULL OR r.project_id = $1)
+          AND r.happened_at >= $2
+          AND NOT {long_lived_stream}
+          AND r.name {in_paths}
+        GROUP BY r.name
         "
     )))
     .bind(project_id)

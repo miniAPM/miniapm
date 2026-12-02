@@ -55,36 +55,41 @@ pub async fn index(
 
     let since = super::period_start(&period);
     let min_duration_ms: Option<f64> = min_duration.as_ref().and_then(|s| s.parse().ok());
-
-    let total_count = models::span::count_traces_filtered(
-        &pool,
-        project_id,
-        root_type_filter,
-        since,
-        search.as_deref(),
-        min_duration_ms,
-    )
-    .await
-    .inspect_err(|e| tracing::error!("Failed to load total count: {e:#}"))
-    .unwrap_or(0);
-
-    let total_pages = (total_count + PAGE_SIZE - 1) / PAGE_SIZE;
     let offset = (page - 1) * PAGE_SIZE;
 
-    let traces = models::span::list_traces_paginated(
-        &pool,
-        project_id,
-        root_type_filter,
-        since,
-        search.as_deref(),
-        min_duration_ms,
-        &sort,
-        PAGE_SIZE,
-        offset,
-    )
-    .await
-    .inspect_err(|e| tracing::error!("Failed to load traces: {e:#}"))
-    .unwrap_or_default();
+    let (total_count, traces) = tokio::join!(
+        async {
+            models::span::count_traces_filtered(
+                &pool,
+                project_id,
+                root_type_filter,
+                since,
+                search.as_deref(),
+                min_duration_ms,
+            )
+            .await
+            .inspect_err(|e| tracing::error!("Failed to load total count: {e:#}"))
+            .unwrap_or(0)
+        },
+        async {
+            models::span::list_traces_paginated(
+                &pool,
+                project_id,
+                root_type_filter,
+                since,
+                search.as_deref(),
+                min_duration_ms,
+                &sort,
+                PAGE_SIZE,
+                offset,
+            )
+            .await
+            .inspect_err(|e| tracing::error!("Failed to load traces: {e:#}"))
+            .unwrap_or_default()
+        },
+    );
+
+    let total_pages = (total_count + PAGE_SIZE - 1) / PAGE_SIZE;
 
     HtmlTemplate(TracesIndexTemplate {
         traces,

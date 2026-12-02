@@ -7,12 +7,12 @@ use std::sync::LazyLock;
 
 /// A root GET span is treated as a long-lived stream when at least 60 seconds
 /// of recorded idle time covers 95% or more of its duration.
-pub(super) const LONG_LIVED_STREAM: &str = r"(
+pub(super) const LONG_LIVED_STREAM: &str = r"COALESCE((
     http_method = 'GET'
     AND duration_ms >= 60000
     AND CAST(COALESCE(json_extract(attributes_json, '$.idle_ns'), '0') AS REAL)
         >= duration_ms * 950000
-)";
+), 0)";
 
 pub async fn hourly_stats(
     pool: &DbPool,

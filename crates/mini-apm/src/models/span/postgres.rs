@@ -7,14 +7,17 @@ use std::sync::LazyLock;
 
 /// A root GET span is treated as a long-lived stream when at least 60 seconds
 /// of recorded idle time covers 95% or more of its duration.
-pub(super) const LONG_LIVED_STREAM: &str = r"(
+/// Kept inline with `COALESCE(..., FALSE)` so Postgres matches the partial
+/// covering indexes without function-call overhead.
+pub(super) const LONG_LIVED_STREAM: &str = r"COALESCE(
     http_method = 'GET'
     AND duration_ms >= 60000
     AND CASE
         WHEN attributes_json->>'idle_ns' ~ '^[0-9]+$'
         THEN (attributes_json->>'idle_ns')::numeric >= duration_ms * 950000
         ELSE FALSE
-    END
+    END,
+    FALSE
 )";
 
 pub async fn hourly_stats(
@@ -22,23 +25,20 @@ pub async fn hourly_stats(
     project_id: Option<i64>,
     hours: i64,
 ) -> anyhow::Result<Vec<TimeSeriesPoint>> {
-    let rows: Vec<(String, i64, f64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let rows: Vec<(String, i64, f64, i64)> = sqlx::query_as(
         r"
         SELECT
             to_char(b.hour, 'YYYY-MM-DD HH24:00'),
-            COUNT(s.id)::bigint,
-            COALESCE(AVG(CASE WHEN NOT {LONG_LIVED_STREAM} THEN s.duration_ms END), 0),
-            COALESCE(SUM(CASE WHEN s.status_code = 2 OR s.http_status_code >= 500 THEN 1 ELSE 0 END), 0)::bigint
+            COALESCE(SUM(r.requests), 0)::bigint,
+            COALESCE(SUM(r.duration_ms) / NULLIF(SUM(r.timed), 0), 0),
+            COALESCE(SUM(r.errors), 0)::bigint
         FROM hour_buckets($2, $3::int) AS b(hour)
-        LEFT JOIN spans s
-            ON s.happened_at >= b.hour
-           AND s.happened_at < b.hour + interval '1 hour'
-           AND s.parent_span_id IS NULL
-           AND ($1::bigint IS NULL OR s.project_id = $1)
+        LEFT JOIN span_rollups r
+            ON r.hour = b.hour AND ($1::bigint IS NULL OR r.project_id = $1)
         GROUP BY b.hour
         ORDER BY b.hour
-        "
-    )))
+        ",
+    )
     .bind(project_id)
     .bind(Stamp::now())
     .bind(hours)

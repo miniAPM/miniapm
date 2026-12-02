@@ -222,3 +222,75 @@ async fn connections_use_utc_and_plan_with_their_parameters() -> anyhow::Result<
     assert_eq!(settings, ("UTC".into(), "force_custom_plan".into()));
     Ok(())
 }
+
+#[tokio::test]
+async fn span_rollups_exclude_long_lived_streams_and_create_optimization_indexes()
+-> anyhow::Result<()> {
+    let pool = test_pool().await;
+    let project = project::ensure_default_project(&pool).await?;
+    let now = crate::time::Stamp::now();
+
+    // Verify all optimization indexes from 0002 exist on partitioned spans
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes
+          WHERE schemaname = current_schema() AND tablename = 'spans'
+          ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await?;
+    for expected in [
+        "spans_db_project_happened",
+        "spans_nonstream_roots_project_happened",
+        "spans_roots_duration",
+        "spans_roots_project_duration",
+        "spans_roots_project_happened",
+        "spans_stream_roots_project_happened",
+    ] {
+        assert!(
+            indexes.iter().any(|name| name == expected),
+            "expected index {expected} in {indexes:?}"
+        );
+    }
+
+    // Insert 1 regular span (20ms) + 1 long-lived failing stream (120000ms)
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, http_method, status_code,
+            span_category, root_span_type, attributes_json, happened_at)
+         VALUES
+            ($1, 't1', '0000000000000001', 0, 1, 20.0, 'GET /ok', 'GET', 0, 'http_server', 'web', '{}', $2),
+            ($1, 't2', '0000000000000002', 0, 1, 120000.0, 'GET /sse', 'GET', 2, 'http_server', 'web', '{\"idle_ns\":\"119000000000\"}', $2)",
+    )
+    .bind(project.id)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+
+    let rollup = || async {
+        sqlx::query_as::<_, (i64, i64, i64, f64)>(
+            "SELECT requests, errors, timed, duration_ms FROM span_rollups WHERE project_id = $1",
+        )
+        .bind(project.id)
+        .fetch_one(&pool)
+        .await
+    };
+
+    assert_eq!(rollup().await?, (2, 1, 1, 20.0));
+
+    // Updating the stream into a normal fast request adds it to timed & duration_ms
+    sqlx::query(
+        "UPDATE spans SET duration_ms = 30.0, status_code = 0, attributes_json = '{}'::jsonb
+          WHERE span_id = '0000000000000002'",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(rollup().await?, (2, 0, 2, 50.0));
+
+    // Deleting the first span decrements requests, timed, and duration_ms cleanly
+    sqlx::query("DELETE FROM spans WHERE span_id = '0000000000000001'")
+        .execute(&pool)
+        .await?;
+    assert_eq!(rollup().await?, (1, 0, 1, 30.0));
+
+    Ok(())
+}
