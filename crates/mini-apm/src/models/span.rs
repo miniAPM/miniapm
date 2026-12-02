@@ -1042,7 +1042,7 @@ const ROUTE_FILTER: &str = "
       AND happened_at >= $2
       AND ($3 IS NULL OR LOWER(name) LIKE '%' || LOWER($3) || '%' OR LOWER(http_url) LIKE '%' || LOWER($3) || '%')";
 
-type RouteRow = (String, String, i64, i64, f64, f64, f64, i64);
+type RouteRow = (String, String, i64, i64, f64, f64, f64, i64, i64);
 
 /// Counts of observed web requests, using the same failure predicate as Routes.
 #[derive(Debug, Clone, Copy)]
@@ -1121,18 +1121,11 @@ pub async fn estimate_web_latency(
 ) -> anyhow::Result<Option<LatencyEstimate>> {
     use rama::futures::TryStreamExt as _;
 
-    let stream = backend::LONG_LIVED_STREAM;
-    let mut rows = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT duration_ms FROM spans
-         WHERE parent_span_id IS NULL AND root_span_type = 'web'
-           AND (project_id = $1 OR $1 IS NULL)
-           AND happened_at >= $2 AND happened_at < $3
-           AND NOT COALESCE({stream}, false)"
-    )))
-    .bind(project_id)
-    .bind(since)
-    .bind(until)
-    .fetch(pool);
+    let mut rows = sqlx::query_scalar(sqlx::AssertSqlSafe(backend::web_latency_durations_sql()))
+        .bind(project_id)
+        .bind(since)
+        .bind(until)
+        .fetch(pool);
     let mut digest = probabilistic_machines::TDigest::new(100).expect("valid compression");
     let mut requests = 0;
     while let Some(duration) = rows.try_next().await? {
@@ -1155,40 +1148,35 @@ pub async fn routes_summary(
     sort: &str,
     limit: i64,
 ) -> anyhow::Result<Vec<RouteSummary>> {
-    // Get unique routes with basic stats
-    let long_lived_stream = backend::LONG_LIVED_STREAM;
-    let routes: Vec<RouteRow> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        r"
-        SELECT
-            name AS path,
-            COALESCE(http_method, 'GET') as method,
-            COUNT(*) as request_count,
-            SUM(CASE WHEN {long_lived_stream} THEN 1 ELSE 0 END) as stream_count,
-            COALESCE(AVG(CASE WHEN NOT {long_lived_stream} THEN duration_ms END), 0) as avg_ms,
-            COALESCE(MAX(CASE WHEN NOT {long_lived_stream} THEN duration_ms END), 0) as max_ms,
-            COALESCE(MIN(CASE WHEN NOT {long_lived_stream} THEN duration_ms END), 0) as min_ms,
-            SUM(CASE WHEN status_code = 2 OR http_status_code >= 500 THEN 1 ELSE 0 END) as error_count
-        FROM spans
-        {ROUTE_FILTER}
-        GROUP BY name, COALESCE(http_method, 'GET')
-        ORDER BY request_count DESC
-        LIMIT $4
-        "
-    )))
-    .bind(project_id)
-    .bind(since)
-    .bind(search)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+    routes_summary_with_count(pool, project_id, since, search, sort, limit)
+        .await
+        .map(|(routes, _)| routes)
+}
+
+pub async fn routes_summary_with_count(
+    pool: &DbPool,
+    project_id: Option<i64>,
+    since: Stamp,
+    search: Option<&str>,
+    sort: &str,
+    limit: i64,
+) -> anyhow::Result<(Vec<RouteSummary>, i64)> {
+    let routes = backend::route_summary_rows(pool, project_id, since, search, limit).await?;
+
+    let Some(total_count) = routes.first().map(|r| r.8) else {
+        return Ok((Vec::new(), 0));
+    };
 
     let paths: Vec<&str> = routes.iter().map(|r| r.0.as_str()).collect();
-    let percentiles = backend::route_percentiles(pool, project_id, since, &paths).await?;
-    let db_stats = route_db_stats(pool, project_id, since, &paths).await?;
+    let (percentiles, db_stats) = tokio::try_join!(
+        backend::route_percentiles(pool, project_id, since, &paths),
+        route_db_stats(pool, project_id, since, &paths),
+    )?;
 
-    let mut result = Vec::new();
-    for (path, method, request_count, stream_count, avg_ms, max_ms, min_ms, error_count) in routes {
+    let mut result = Vec::with_capacity(routes.len());
+    for (path, method, request_count, stream_count, avg_ms, max_ms, min_ms, error_count, _) in
+        routes
+    {
         let (p95, p99) = percentiles.get(&path).copied().unwrap_or((0, 0));
         let (avg_db_ms, avg_db_count) = db_stats.get(&path).copied().unwrap_or((0, 0));
         let error_rate = if request_count > 0 {
@@ -1224,7 +1212,7 @@ pub async fn routes_summary(
         _ => {} // default: already sorted by request_count
     }
 
-    Ok(result)
+    Ok((result, total_count))
 }
 
 pub async fn routes_count(
@@ -1245,6 +1233,10 @@ pub async fn routes_count(
         .await?)
 }
 
+/// Service clock-skew grace window when pruning child DB span partitions
+/// relative to the root span `since` cutoff.
+const DB_CHILD_CLOCK_SKEW_SECS: i64 = 300;
+
 async fn route_db_stats(
     pool: &DbPool,
     project_id: Option<i64>,
@@ -1252,36 +1244,15 @@ async fn route_db_stats(
     paths: &[&str],
 ) -> anyhow::Result<HashMap<String, (i64, i64)>> {
     let in_paths = db::in_text_list(3);
-    let long_lived_stream = backend::LONG_LIVED_STREAM;
-    let rows: Vec<(String, f64, f64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        r"
-        WITH roots AS (
-            SELECT trace_id, name AS path
-            FROM spans
-            WHERE parent_span_id IS NULL
-              AND ($1 IS NULL OR project_id = $1)
-              AND happened_at >= $2
-              AND NOT {long_lived_stream}
-              AND name {in_paths}
-        ),
-        db AS (
-            SELECT s.trace_id, SUM(s.duration_ms) AS db_ms, COUNT(*) AS db_count
-            FROM spans s
-            JOIN (SELECT DISTINCT trace_id FROM roots) r ON r.trace_id = s.trace_id
-            WHERE s.span_category = 'db'
-            GROUP BY s.trace_id
-        )
-        SELECT roots.path, AVG(db.db_ms), AVG(CAST(db.db_count AS DOUBLE PRECISION))
-        FROM roots
-        JOIN db ON db.trace_id = roots.trace_id
-        GROUP BY roots.path
-        "
-    )))
-    .bind(project_id)
-    .bind(since)
-    .bind(db::text_list(paths))
-    .fetch_all(pool)
-    .await?;
+    let child_since = Stamp(since.0 - jiff::SignedDuration::from_secs(DB_CHILD_CLOCK_SKEW_SECS));
+    let rows: Vec<(String, f64, f64)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(backend::route_db_stats_sql(&in_paths)))
+            .bind(project_id)
+            .bind(since)
+            .bind(db::text_list(paths))
+            .bind(child_since)
+            .fetch_all(pool)
+            .await?;
 
     Ok(rows
         .into_iter()

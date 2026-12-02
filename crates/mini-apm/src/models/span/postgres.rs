@@ -1,4 +1,7 @@
-use super::{LatencyStats, SPAN_COLUMNS, SPAN_UPSERT, SpanRow, TimeSeriesPoint, placeholders};
+use super::{
+    LatencyStats, ROUTE_FILTER, RouteRow, SPAN_COLUMNS, SPAN_UPSERT, SpanRow, TimeSeriesPoint,
+    placeholders,
+};
 use crate::DbPool;
 use crate::db;
 use crate::time::Stamp;
@@ -7,14 +10,46 @@ use std::sync::LazyLock;
 
 /// A root GET span is treated as a long-lived stream when at least 60 seconds
 /// of recorded idle time covers 95% or more of its duration.
-pub(super) const LONG_LIVED_STREAM: &str = r"(
+/// Kept inline with `COALESCE(..., FALSE)` so Postgres matches the partial
+/// covering indexes without function-call overhead.
+const LONG_LIVED_STREAM: &str = r"COALESCE(
     http_method = 'GET'
     AND duration_ms >= 60000
     AND CASE
         WHEN attributes_json->>'idle_ns' ~ '^[0-9]+$'
         THEN (attributes_json->>'idle_ns')::numeric >= duration_ms * 950000
         ELSE FALSE
-    END
+    END,
+    FALSE
+)";
+
+/// Table-qualified (`s.`) version of [`LONG_LIVED_STREAM`] for joins against `spans s`.
+const LONG_LIVED_STREAM_S: &str = r"COALESCE(
+    s.http_method = 'GET'
+    AND s.duration_ms >= 60000
+    AND CASE
+        WHEN s.attributes_json->>'idle_ns' ~ '^[0-9]+$'
+        THEN (s.attributes_json->>'idle_ns')::numeric >= s.duration_ms * 950000
+        ELSE FALSE
+    END,
+    FALSE
+)";
+
+/// Matches the bounded partial covering indexes (`spans_nonstream_roots_project_happened`
+/// and `spans_stream_roots_project_happened`). Keeps total variable-width INCLUDE
+/// payload well below PostgreSQL's 2,704 B B-tree tuple limit.
+const COMPACT_ROOT_TEXT: &str = r"octet_length(name) <= 1024
+    AND (http_method IS NULL OR octet_length(http_method) <= 64)
+    AND octet_length(trace_id) <= 128
+    AND (root_span_type IS NULL OR octet_length(root_span_type) <= 32)";
+
+/// Disjoint complement of [`COMPACT_ROOT_TEXT`], matching
+/// `spans_oversized_roots_project_happened`. Always evaluates to TRUE or FALSE.
+const OVERSIZED_ROOT_TEXT: &str = r"(
+    octet_length(name) > 1024
+    OR (http_method IS NOT NULL AND octet_length(http_method) > 64)
+    OR octet_length(trace_id) > 128
+    OR (root_span_type IS NOT NULL AND octet_length(root_span_type) > 32)
 )";
 
 pub async fn hourly_stats(
@@ -22,23 +57,20 @@ pub async fn hourly_stats(
     project_id: Option<i64>,
     hours: i64,
 ) -> anyhow::Result<Vec<TimeSeriesPoint>> {
-    let rows: Vec<(String, i64, f64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let rows: Vec<(String, i64, f64, i64)> = sqlx::query_as(
         r"
         SELECT
             to_char(b.hour, 'YYYY-MM-DD HH24:00'),
-            COUNT(s.id)::bigint,
-            COALESCE(AVG(CASE WHEN NOT {LONG_LIVED_STREAM} THEN s.duration_ms END), 0),
-            COALESCE(SUM(CASE WHEN s.status_code = 2 OR s.http_status_code >= 500 THEN 1 ELSE 0 END), 0)::bigint
+            COALESCE(SUM(r.requests), 0)::bigint,
+            COALESCE(SUM(r.duration_ms) / NULLIF(SUM(r.timed), 0), 0),
+            COALESCE(SUM(r.errors), 0)::bigint
         FROM hour_buckets($2, $3::int) AS b(hour)
-        LEFT JOIN spans s
-            ON s.happened_at >= b.hour
-           AND s.happened_at < b.hour + interval '1 hour'
-           AND s.parent_span_id IS NULL
-           AND ($1::bigint IS NULL OR s.project_id = $1)
+        LEFT JOIN span_rollups r
+            ON r.hour = b.hour AND ($1::bigint IS NULL OR r.project_id = $1)
         GROUP BY b.hour
         ORDER BY b.hour
-        "
-    )))
+        ",
+    )
     .bind(project_id)
     .bind(Stamp::now())
     .bind(hours)
@@ -162,14 +194,32 @@ pub async fn latency_stats_since(
 ) -> anyhow::Result<LatencyStats> {
     let (avg, p95, p99): (Option<f64>, Option<f64>, Option<f64>) =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT AVG(duration_ms),
-                percentile_disc(0.95) WITHIN GROUP (ORDER BY duration_ms),
-                percentile_disc(0.99) WITHIN GROUP (ORDER BY duration_ms)
-         FROM spans
-         WHERE parent_span_id IS NULL
-           AND happened_at >= $1
-           AND ($2 IS NULL OR project_id = $2)
-           AND NOT {LONG_LIVED_STREAM}"
+            "WITH oversized_ids AS MATERIALIZED (
+                SELECT id, happened_at
+                FROM spans
+                WHERE parent_span_id IS NULL
+                  AND happened_at >= $1
+                  AND ($2 IS NULL OR project_id = $2)
+                  AND {OVERSIZED_ROOT_TEXT}
+            ),
+            samples AS (
+                SELECT duration_ms
+                FROM spans
+                WHERE parent_span_id IS NULL
+                  AND happened_at >= $1
+                  AND ($2 IS NULL OR project_id = $2)
+                  AND {COMPACT_ROOT_TEXT}
+                  AND NOT {LONG_LIVED_STREAM}
+                UNION ALL
+                SELECT s.duration_ms
+                FROM oversized_ids o
+                JOIN spans s ON s.id = o.id AND s.happened_at = o.happened_at
+                WHERE NOT {LONG_LIVED_STREAM_S}
+            )
+            SELECT AVG(duration_ms),
+                   percentile_disc(0.95) WITHIN GROUP (ORDER BY duration_ms),
+                   percentile_disc(0.99) WITHIN GROUP (ORDER BY duration_ms)
+            FROM samples"
         )))
         .bind(since)
         .bind(project_id)
@@ -182,6 +232,176 @@ pub async fn latency_stats_since(
     })
 }
 
+/// SQL returning timed non-stream web root durations in `[since, until)` for
+/// project `$1` (or all projects when `$1 IS NULL`).
+pub(super) fn web_latency_durations_sql() -> String {
+    format!(
+        "WITH oversized_ids AS MATERIALIZED (
+            SELECT id, happened_at
+            FROM spans
+            WHERE parent_span_id IS NULL
+              AND ($1 IS NULL OR project_id = $1)
+              AND happened_at >= $2 AND happened_at < $3
+              AND {OVERSIZED_ROOT_TEXT}
+        )
+        SELECT duration_ms
+        FROM spans
+        WHERE parent_span_id IS NULL AND root_span_type = 'web'
+          AND duration_ms IS NOT NULL
+          AND ($1 IS NULL OR project_id = $1)
+          AND happened_at >= $2 AND happened_at < $3
+          AND {COMPACT_ROOT_TEXT}
+          AND NOT {LONG_LIVED_STREAM}
+        UNION ALL
+        SELECT s.duration_ms
+        FROM oversized_ids o
+        JOIN spans s ON s.id = o.id AND s.happened_at = o.happened_at
+        WHERE s.root_span_type = 'web'
+          AND s.duration_ms IS NOT NULL
+          AND NOT {LONG_LIVED_STREAM_S}"
+    )
+}
+
+/// Route summary rows backed by compact Index Only Scans (`spans_nonstream_roots_*`
+/// and `spans_stream_roots_*`) plus a fixed-width PK fallback for oversized rows.
+pub(super) async fn route_summary_rows(
+    pool: &DbPool,
+    project_id: Option<i64>,
+    since: Stamp,
+    search: Option<&str>,
+    limit: i64,
+) -> anyhow::Result<Vec<RouteRow>> {
+    let sql = format!(
+        r"
+        WITH oversized_ids AS MATERIALIZED (
+            SELECT id, happened_at
+            FROM spans
+            WHERE parent_span_id IS NULL
+              AND ($1 IS NULL OR project_id = $1)
+              AND happened_at >= $2
+              AND {OVERSIZED_ROOT_TEXT}
+        ),
+        combined AS (
+            SELECT
+                name AS path,
+                COALESCE(http_method, 'GET') AS method,
+                COUNT(*) AS request_count,
+                CAST(0 AS BIGINT) AS stream_count,
+                COUNT(duration_ms) AS timed_count,
+                COALESCE(SUM(duration_ms), 0.0) AS sum_ms,
+                MAX(duration_ms) AS max_ms,
+                MIN(duration_ms) AS min_ms,
+                SUM(CASE WHEN status_code = 2 OR http_status_code >= 500 THEN 1 ELSE 0 END) AS error_count
+            FROM spans
+            {ROUTE_FILTER}
+              AND {COMPACT_ROOT_TEXT}
+              AND NOT {LONG_LIVED_STREAM}
+            GROUP BY name, COALESCE(http_method, 'GET')
+            UNION ALL
+            SELECT
+                name AS path,
+                COALESCE(http_method, 'GET') AS method,
+                COUNT(*) AS request_count,
+                COUNT(*) AS stream_count,
+                CAST(0 AS BIGINT) AS timed_count,
+                CAST(0.0 AS DOUBLE PRECISION) AS sum_ms,
+                CAST(NULL AS DOUBLE PRECISION) AS max_ms,
+                CAST(NULL AS DOUBLE PRECISION) AS min_ms,
+                SUM(CASE WHEN status_code = 2 OR http_status_code >= 500 THEN 1 ELSE 0 END) AS error_count
+            FROM spans
+            {ROUTE_FILTER}
+              AND {COMPACT_ROOT_TEXT}
+              AND {LONG_LIVED_STREAM}
+            GROUP BY name, COALESCE(http_method, 'GET')
+            UNION ALL
+            SELECT
+                s.name AS path,
+                COALESCE(s.http_method, 'GET') AS method,
+                COUNT(*) AS request_count,
+                SUM(CASE WHEN {LONG_LIVED_STREAM_S} THEN 1 ELSE 0 END) AS stream_count,
+                COUNT(s.duration_ms) FILTER (WHERE NOT {LONG_LIVED_STREAM_S}) AS timed_count,
+                COALESCE(SUM(s.duration_ms) FILTER (WHERE NOT {LONG_LIVED_STREAM_S}), 0.0) AS sum_ms,
+                MAX(s.duration_ms) FILTER (WHERE NOT {LONG_LIVED_STREAM_S}) AS max_ms,
+                MIN(s.duration_ms) FILTER (WHERE NOT {LONG_LIVED_STREAM_S}) AS min_ms,
+                SUM(CASE WHEN s.status_code = 2 OR s.http_status_code >= 500 THEN 1 ELSE 0 END) AS error_count
+            FROM oversized_ids o
+            JOIN spans s ON s.id = o.id AND s.happened_at = o.happened_at
+            WHERE s.root_span_type = 'web'
+              AND ($3 IS NULL OR LOWER(s.name) LIKE '%' || LOWER($3) || '%' OR LOWER(s.http_url) LIKE '%' || LOWER($3) || '%')
+            GROUP BY s.name, COALESCE(s.http_method, 'GET')
+        )
+        SELECT
+            path,
+            method,
+            CAST(SUM(request_count) AS BIGINT) AS request_count,
+            CAST(SUM(stream_count) AS BIGINT) AS stream_count,
+            COALESCE(SUM(sum_ms) / NULLIF(SUM(timed_count), 0), 0.0) AS avg_ms,
+            COALESCE(MAX(max_ms), 0.0) AS max_ms,
+            COALESCE(MIN(min_ms), 0.0) AS min_ms,
+            CAST(SUM(error_count) AS BIGINT) AS error_count,
+            COUNT(*) OVER () AS total_routes
+        FROM combined
+        GROUP BY path, method
+        ORDER BY request_count DESC
+        LIMIT $4
+        "
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(since)
+        .bind(search)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// SQL computing per-route DB latency/count averages.
+/// Kept as a separate `db` CTE rather than joining `DISTINCT trace_id FROM roots`
+/// inside `db`: Postgres satisfies `db` in one Index Only Scan of
+/// `spans_db_project_happened` (`INCLUDE (duration_ms)`) + Hash Join (~170 ms on
+/// 800k DB spans), whereas joining `roots` inside `db` triggers a 100k-iteration
+/// Nested Loop on `spans_trace_id_span_id_happened_at_key` (>10 s on `/performance`).
+pub(super) fn route_db_stats_sql(in_paths: &str) -> String {
+    format!(
+        "WITH oversized_ids AS MATERIALIZED (
+            SELECT id, happened_at
+            FROM spans
+            WHERE parent_span_id IS NULL
+              AND ($1 IS NULL OR project_id = $1)
+              AND happened_at >= $2
+              AND {OVERSIZED_ROOT_TEXT}
+        ),
+        roots AS (
+            SELECT trace_id, name AS path
+            FROM spans
+            WHERE parent_span_id IS NULL
+              AND ($1 IS NULL OR project_id = $1)
+              AND happened_at >= $2
+              AND {COMPACT_ROOT_TEXT}
+              AND NOT {LONG_LIVED_STREAM}
+              AND name {in_paths}
+            UNION ALL
+            SELECT s.trace_id, s.name AS path
+            FROM oversized_ids o
+            JOIN spans s ON s.id = o.id AND s.happened_at = o.happened_at
+            WHERE NOT {LONG_LIVED_STREAM_S}
+              AND s.name {in_paths}
+        ),
+        db AS (
+            SELECT trace_id, SUM(duration_ms) AS db_ms, COUNT(*) AS db_count
+            FROM spans
+            WHERE span_category = 'db'
+              AND ($1 IS NULL OR project_id = $1)
+              AND happened_at >= $4
+            GROUP BY trace_id
+        )
+        SELECT r.path, COALESCE(AVG(db.db_ms), 0.0), AVG(CAST(db.db_count AS DOUBLE PRECISION))
+        FROM roots r
+        JOIN db ON db.trace_id = r.trace_id
+        GROUP BY r.path"
+    )
+}
+
 /// Nearest-rank p95 and p99 of non-stream root spans for each route in `paths`
 pub(super) async fn route_percentiles(
     pool: &DbPool,
@@ -189,19 +409,38 @@ pub(super) async fn route_percentiles(
     since: Stamp,
     paths: &[&str],
 ) -> anyhow::Result<HashMap<String, (i64, i64)>> {
+    let in_paths = db::in_text_list(3);
     let rows: Vec<(String, Option<f64>, Option<f64>)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT name,
-                percentile_disc(0.95) WITHIN GROUP (ORDER BY duration_ms),
-                percentile_disc(0.99) WITHIN GROUP (ORDER BY duration_ms)
-         FROM spans
-         WHERE parent_span_id IS NULL
-           AND ($1 IS NULL OR project_id = $1)
-           AND happened_at >= $2
-           AND NOT {LONG_LIVED_STREAM}
-           AND name {}
-         GROUP BY name",
-            db::in_text_list(3)
+            "WITH oversized_ids AS MATERIALIZED (
+                SELECT id, happened_at
+                FROM spans
+                WHERE parent_span_id IS NULL
+                  AND ($1 IS NULL OR project_id = $1)
+                  AND happened_at >= $2
+                  AND {OVERSIZED_ROOT_TEXT}
+            ),
+            samples AS (
+                SELECT name, duration_ms
+                FROM spans
+                WHERE parent_span_id IS NULL
+                  AND ($1 IS NULL OR project_id = $1)
+                  AND happened_at >= $2
+                  AND {COMPACT_ROOT_TEXT}
+                  AND NOT {LONG_LIVED_STREAM}
+                  AND name {in_paths}
+                UNION ALL
+                SELECT s.name, s.duration_ms
+                FROM oversized_ids o
+                JOIN spans s ON s.id = o.id AND s.happened_at = o.happened_at
+                WHERE NOT {LONG_LIVED_STREAM_S}
+                  AND s.name {in_paths}
+            )
+            SELECT name,
+                   percentile_disc(0.95) WITHIN GROUP (ORDER BY duration_ms),
+                   percentile_disc(0.99) WITHIN GROUP (ORDER BY duration_ms)
+            FROM samples
+            GROUP BY name"
         )))
         .bind(project_id)
         .bind(since)

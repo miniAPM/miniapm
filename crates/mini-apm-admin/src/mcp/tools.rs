@@ -472,28 +472,27 @@ impl MiniApm {
         let kind = p.kind.map(Kind::root_type);
         let since = p.period.and_then(Period::start);
         let search = p.search.as_deref();
-        let traces = span::list_traces_paginated(
-            &self.pool,
-            project_id,
-            kind,
-            since,
-            search,
-            p.min_duration_ms,
-            sort,
-            limit,
-            i64::from(p.offset),
+        let (traces, total) = tokio::try_join!(
+            span::list_traces_paginated(
+                &self.pool,
+                project_id,
+                kind,
+                since,
+                search,
+                p.min_duration_ms,
+                sort,
+                limit,
+                i64::from(p.offset),
+            ),
+            span::count_traces_filtered(
+                &self.pool,
+                project_id,
+                kind,
+                since,
+                search,
+                p.min_duration_ms,
+            ),
         )
-        .await
-        .map_err(|e| internal(&e))?;
-        let total = span::count_traces_filtered(
-            &self.pool,
-            project_id,
-            kind,
-            since,
-            search,
-            p.min_duration_ms,
-        )
-        .await
         .map_err(|e| internal(&e))?;
         structured(Traces { traces, total })
     }
