@@ -51,13 +51,17 @@ struct SpanIndexSpec {
     definition: &'static str,
 }
 
-const SPAN_QUERY_INDEXES: [SpanIndexSpec; 6] = [
+const SPAN_QUERY_INDEXES: [SpanIndexSpec; 7] = [
     SpanIndexSpec {
         name: "spans_nonstream_roots_project_happened",
         short_prefix: "idx02_nsr",
         definition: "(project_id, happened_at DESC) \
-            INCLUDE (root_span_type, duration_ms, status_code, http_status_code, trace_id) \
+            INCLUDE (root_span_type, name, http_method, duration_ms, status_code, http_status_code, trace_id) \
             WHERE parent_span_id IS NULL \
+              AND octet_length(name) <= 1024 \
+              AND (http_method IS NULL OR octet_length(http_method) <= 64) \
+              AND octet_length(trace_id) <= 128 \
+              AND (root_span_type IS NULL OR octet_length(root_span_type) <= 32) \
               AND NOT COALESCE(\
                   http_method = 'GET' \
                   AND duration_ms >= 60000 \
@@ -73,8 +77,12 @@ const SPAN_QUERY_INDEXES: [SpanIndexSpec; 6] = [
         name: "spans_stream_roots_project_happened",
         short_prefix: "idx02_sr",
         definition: "(project_id, happened_at DESC) \
-            INCLUDE (root_span_type, status_code, http_status_code) \
+            INCLUDE (root_span_type, name, http_method, status_code, http_status_code) \
             WHERE parent_span_id IS NULL \
+              AND octet_length(name) <= 1024 \
+              AND (http_method IS NULL OR octet_length(http_method) <= 64) \
+              AND octet_length(trace_id) <= 128 \
+              AND (root_span_type IS NULL OR octet_length(root_span_type) <= 32) \
               AND COALESCE(\
                   http_method = 'GET' \
                   AND duration_ms >= 60000 \
@@ -84,6 +92,19 @@ const SPAN_QUERY_INDEXES: [SpanIndexSpec; 6] = [
                       ELSE FALSE \
                   END, \
                   FALSE\
+              )",
+    },
+    SpanIndexSpec {
+        name: "spans_oversized_roots_project_happened",
+        short_prefix: "idx02_ovr",
+        definition: "(project_id, happened_at DESC) \
+            INCLUDE (id) \
+            WHERE parent_span_id IS NULL \
+              AND (\
+                  octet_length(name) > 1024 \
+                  OR (http_method IS NOT NULL AND octet_length(http_method) > 64) \
+                  OR octet_length(trace_id) > 128 \
+                  OR (root_span_type IS NOT NULL AND octet_length(root_span_type) > 32)\
               )",
     },
     SpanIndexSpec {
@@ -119,7 +140,11 @@ fn partition_index_name(prefix: &str, partition: &str) -> String {
     if candidate.len() <= 63 {
         candidate
     } else {
-        let mut s = candidate[..54].to_string();
+        let mut cut = 54;
+        while !candidate.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut s = candidate[..cut].to_string();
         let mut h: u32 = 2_166_136_261;
         for b in partition.bytes() {
             h ^= u32::from(b);
@@ -131,7 +156,7 @@ fn partition_index_name(prefix: &str, partition: &str) -> String {
 }
 
 /// On upgrades from 0001 where `spans` already exists, build and attach the
-/// six 0002 partition indexes online via `CREATE INDEX CONCURRENTLY` before
+/// seven 0002 partition indexes online via `CREATE INDEX CONCURRENTLY` before
 /// `sqlx::migrate!` runs so collectors can continue inserting spans while the
 /// indexes build. Fresh databases skip this and let 0002 build them on empty
 /// tables.

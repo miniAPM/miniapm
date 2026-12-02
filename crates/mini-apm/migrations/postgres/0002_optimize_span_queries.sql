@@ -1,17 +1,22 @@
 -- Optimize PostgreSQL dashboard, routes, and traces queries on partitioned spans.
 
--- Covering partial index for non-stream root span queries (latency stats,
--- routes summary, route percentiles, route DB stats, web latency estimates).
--- INCLUDE keeps only small fixed-width/bounded columns (omitting unbounded OTLP
--- `name` and `http_method` strings so large span names can never exceed
--- PostgreSQL's B-tree tuple-size limit during migration or batch ingestion).
+-- Covering partial index for compact non-stream root span queries (latency
+-- stats, routes summary, route percentiles, route DB stats, web latency).
+-- All variable-width INCLUDE columns are bounded in the partial predicate
+-- (<= 1,248 B text total, well below PostgreSQL's 2,704 B B-tree tuple limit),
+-- while any oversized root span is indexed by spans_oversized_roots_project_happened
+-- so large OTLP span names never fail migration or batch ingestion.
 -- On existing deployments, db::postgres::ensure_span_indexes_online builds and
 -- attaches partition indexes with CREATE INDEX CONCURRENTLY before this
 -- migration runs, making these IF NOT EXISTS statements instant no-ops.
 CREATE INDEX IF NOT EXISTS spans_nonstream_roots_project_happened
     ON spans (project_id, happened_at DESC)
-    INCLUDE (root_span_type, duration_ms, status_code, http_status_code, trace_id)
+    INCLUDE (root_span_type, name, http_method, duration_ms, status_code, http_status_code, trace_id)
     WHERE parent_span_id IS NULL
+      AND octet_length(name) <= 1024
+      AND (http_method IS NULL OR octet_length(http_method) <= 64)
+      AND octet_length(trace_id) <= 128
+      AND (root_span_type IS NULL OR octet_length(root_span_type) <= 32)
       AND NOT COALESCE(
           http_method = 'GET'
           AND duration_ms >= 60000
@@ -23,12 +28,16 @@ CREATE INDEX IF NOT EXISTS spans_nonstream_roots_project_happened
           FALSE
       );
 
--- Compact partial index for long-lived stream root spans so routes summary
--- locates streams without scanning non-stream rows or re-evaluating JSONB.
+-- Covering partial index for compact long-lived stream root spans so routes
+-- summary counts streams via Index Only Scan without touching non-stream rows.
 CREATE INDEX IF NOT EXISTS spans_stream_roots_project_happened
     ON spans (project_id, happened_at DESC)
-    INCLUDE (root_span_type, status_code, http_status_code)
+    INCLUDE (root_span_type, name, http_method, status_code, http_status_code)
     WHERE parent_span_id IS NULL
+      AND octet_length(name) <= 1024
+      AND (http_method IS NULL OR octet_length(http_method) <= 64)
+      AND octet_length(trace_id) <= 128
+      AND (root_span_type IS NULL OR octet_length(root_span_type) <= 32)
       AND COALESCE(
           http_method = 'GET'
           AND duration_ms >= 60000
@@ -38,6 +47,21 @@ CREATE INDEX IF NOT EXISTS spans_stream_roots_project_happened
               ELSE FALSE
           END,
           FALSE
+      );
+
+-- Fixed-width partial index capturing root spans excluded from the compact
+-- covering indexes above (oversized name/http_method/trace_id/root_span_type).
+-- Empty (8 KB) on normal workloads; INCLUDE (id) lets queries prove zero
+-- oversized rows via Index Only Scan and join back via spans_pkey when present.
+CREATE INDEX IF NOT EXISTS spans_oversized_roots_project_happened
+    ON spans (project_id, happened_at DESC)
+    INCLUDE (id)
+    WHERE parent_span_id IS NULL
+      AND (
+          octet_length(name) > 1024
+          OR (http_method IS NOT NULL AND octet_length(http_method) > 64)
+          OR octet_length(trace_id) > 128
+          OR (root_span_type IS NOT NULL AND octet_length(root_span_type) > 32)
       );
 
 -- Narrow partial index for project-scoped root trace listing and counts.
@@ -169,12 +193,41 @@ WITH affected AS (
     SELECT DISTINCT project_id, date_trunc('hour', happened_at, 'UTC') AS hour
       FROM spans
      WHERE parent_span_id IS NULL
+       AND octet_length(name) <= 1024
+       AND (http_method IS NULL OR octet_length(http_method) <= 64)
+       AND octet_length(trace_id) <= 128
+       AND (root_span_type IS NULL OR octet_length(root_span_type) <= 32)
        AND COALESCE(
            http_method = 'GET'
            AND duration_ms >= 60000
            AND CASE
                WHEN attributes_json->>'idle_ns' ~ '^[0-9]+$'
                THEN (attributes_json->>'idle_ns')::numeric >= duration_ms * 950000
+               ELSE FALSE
+           END,
+           FALSE
+       )
+    UNION
+    SELECT DISTINCT s.project_id, date_trunc('hour', s.happened_at, 'UTC') AS hour
+      FROM (
+          SELECT id, happened_at
+            FROM spans
+           WHERE parent_span_id IS NULL
+             AND (
+                 octet_length(name) > 1024
+                 OR (http_method IS NOT NULL AND octet_length(http_method) > 64)
+                 OR octet_length(trace_id) > 128
+                 OR (root_span_type IS NOT NULL AND octet_length(root_span_type) > 32)
+             )
+      ) o
+      JOIN spans s ON s.id = o.id AND s.happened_at = o.happened_at
+     WHERE s.parent_span_id IS NULL
+       AND COALESCE(
+           s.http_method = 'GET'
+           AND s.duration_ms >= 60000
+           AND CASE
+               WHEN s.attributes_json->>'idle_ns' ~ '^[0-9]+$'
+               THEN (s.attributes_json->>'idle_ns')::numeric >= s.duration_ms * 950000
                ELSE FALSE
            END,
            FALSE

@@ -241,6 +241,7 @@ async fn span_rollups_exclude_long_lived_streams_and_create_optimization_indexes
     for expected in [
         "spans_db_project_happened",
         "spans_nonstream_roots_project_happened",
+        "spans_oversized_roots_project_happened",
         "spans_roots_duration",
         "spans_roots_project_duration",
         "spans_roots_project_happened",
@@ -490,23 +491,7 @@ async fn online_index_build_attaches_partitions_and_accepts_oversized_span_names
     .execute(&pool)
     .await?;
 
-    let huge_name_2 = incompressible_text(10_000, 0x1234_5678);
-    let huge_stream_name = incompressible_text(10_000, 0x8765_4321);
-    sqlx::query(
-        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
-            end_time_unix_nano, duration_ms, name, http_method, span_category,
-            root_span_type, attributes_json, happened_at)
-         VALUES
-            ($1, 'huge-post', '0000000000000902', 0, 1, 30.0, $2, $3, 'http_server', 'web', '{}', $5),
-            ($1, 'huge-stream', '0000000000000903', 0, 1, 120000.0, $4, 'GET', 'http_server', 'web', '{\"idle_ns\":\"119000000000\"}', $5)",
-    )
-    .bind(project.id)
-    .bind(&huge_name_2)
-    .bind(&huge_method)
-    .bind(&huge_stream_name)
-    .bind(now)
-    .execute(&pool)
-    .await?;
+    assert_compact_and_oversized_queries(&pool, project.id, now, &huge_method).await?;
 
     // Re-running ensure_span_indexes_online is an idempotent no-op
     ensure_span_indexes_online(&pool).await?;
@@ -517,4 +502,116 @@ async fn online_index_build_attaches_partitions_and_accepts_oversized_span_names
         .await?;
     admin.close().await;
     Ok(())
+}
+
+async fn assert_compact_and_oversized_queries(
+    pool: &DbPool,
+    project_id: i64,
+    now: crate::time::Stamp,
+    huge_method: &str,
+) -> anyhow::Result<()> {
+    let huge_name_2 = incompressible_text(10_000, 0x1234_5678);
+    let huge_stream_name = incompressible_text(10_000, 0x8765_4321);
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, http_method, span_category,
+            root_span_type, attributes_json, happened_at)
+         VALUES
+            ($1, 'huge-post', '0000000000000902', 0, 1, 30.0, $2, $3, 'http_server', 'web', '{}', $5),
+            ($1, 'huge-stream', '0000000000000903', 0, 1, 120000.0, $4, 'GET', 'http_server', 'web', '{\"idle_ns\":\"119000000000\"}', $5),
+            ($1, 'compact-1', '0000000000000904', 0, 1, 10.0, 'GET /compact', 'GET', 'http_server', 'web', '{}', $5)",
+    )
+    .bind(project_id)
+    .bind(&huge_name_2)
+    .bind(huge_method)
+    .bind(&huge_stream_name)
+    .bind(now)
+    .execute(pool)
+    .await?;
+
+    // Attach a child DB span to one of the oversized root spans to verify route_db_stats
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, parent_span_id,
+            start_time_unix_nano, end_time_unix_nano, duration_ms, name,
+            span_category, happened_at)
+         VALUES ($1, 'huge-post', '0000000000000905', '0000000000000902', 0, 1, 12.0,
+            'SELECT huge', 'db', $2)",
+    )
+    .bind(project_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+
+    // Verify compact + oversized (regular + stream) spans all surface accurately across queries
+    let since = crate::time::hours_ago(1);
+    let until = crate::time::Stamp(now.0 + jiff::SignedDuration::from_secs(60));
+    let stats = crate::models::span::latency_stats_since(pool, Some(project_id), since).await?;
+    // Non-stream durations: 10, 25, 30 -> avg 21.67 (~22), p95=30, p99=30
+    assert_eq!((stats.avg_ms, stats.p95_ms, stats.p99_ms), (22, 30, 30));
+
+    let estimate = crate::models::span::estimate_web_latency(pool, Some(project_id), since, until)
+        .await?
+        .expect("web latency estimate should include compact and oversized spans");
+    assert_eq!(estimate.requests, 3);
+
+    let (routes, total) = crate::models::span::routes_summary_with_count(
+        pool,
+        Some(project_id),
+        since,
+        None,
+        "requests",
+        10,
+    )
+    .await?;
+    assert_eq!(total, 4);
+    let huge_post = routes
+        .iter()
+        .find(|r| r.path == huge_name_2)
+        .expect("oversized non-stream route missing");
+    assert_eq!(
+        (
+            huge_post.request_count,
+            huge_post.stream_count,
+            huge_post.avg_ms,
+            huge_post.p95_ms,
+            huge_post.avg_db_ms,
+            huge_post.avg_db_count
+        ),
+        (1, 0, 30, 30, 12, 1)
+    );
+    let huge_stream = routes
+        .iter()
+        .find(|r| r.path == huge_stream_name)
+        .expect("oversized stream route missing");
+    assert_eq!(
+        (
+            huge_stream.request_count,
+            huge_stream.stream_count,
+            huge_stream.avg_ms
+        ),
+        (1, 1, 0)
+    );
+    let compact = routes
+        .iter()
+        .find(|r| r.path == "GET /compact")
+        .expect("compact route missing");
+    assert_eq!(
+        (compact.request_count, compact.avg_ms, compact.p95_ms),
+        (1, 10, 10)
+    );
+    Ok(())
+}
+
+#[test]
+fn partition_index_name_handles_long_multibyte_utf8() {
+    for pad in 0..4 {
+        let long_utf8 = format!("spans_{}{}", "a".repeat(pad), "日本語".repeat(25));
+        let idx = partition_index_name("idx02_nsr", &long_utf8);
+        assert!(
+            idx.len() <= 63,
+            "len {} exceeded 63 bytes: {idx}",
+            idx.len()
+        );
+        assert!(idx.starts_with("idx02_nsr_spans_"));
+    }
 }

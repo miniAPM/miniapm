@@ -1,4 +1,7 @@
-use super::{LatencyStats, SPAN_COLUMNS, SPAN_UPSERT, SpanRow, TimeSeriesPoint, placeholders};
+use super::{
+    LatencyStats, ROUTE_FILTER, RouteRow, SPAN_COLUMNS, SPAN_UPSERT, SpanRow, TimeSeriesPoint,
+    placeholders,
+};
 use crate::DbPool;
 use crate::db;
 use crate::time::{self, Stamp};
@@ -7,7 +10,7 @@ use std::sync::LazyLock;
 
 /// A root GET span is treated as a long-lived stream when at least 60 seconds
 /// of recorded idle time covers 95% or more of its duration.
-pub(super) const LONG_LIVED_STREAM: &str = r"COALESCE((
+const LONG_LIVED_STREAM: &str = r"COALESCE((
     http_method = 'GET'
     AND duration_ms >= 60000
     AND CAST(COALESCE(json_extract(attributes_json, '$.idle_ns'), '0') AS REAL)
@@ -224,6 +227,66 @@ async fn route_durations(
         durations.entry(path).or_default().push(duration);
     }
     Ok(durations)
+}
+
+pub(super) fn web_latency_durations_sql() -> String {
+    format!(
+        "SELECT duration_ms FROM spans
+         WHERE parent_span_id IS NULL AND root_span_type = 'web'
+           AND duration_ms IS NOT NULL
+           AND ($1 IS NULL OR project_id = $1)
+           AND happened_at >= $2 AND happened_at < $3
+           AND NOT {LONG_LIVED_STREAM}"
+    )
+}
+
+pub(super) async fn route_summary_rows(
+    pool: &DbPool,
+    project_id: Option<i64>,
+    since: Stamp,
+    search: Option<&str>,
+    limit: i64,
+) -> anyhow::Result<Vec<RouteRow>> {
+    let sql = format!(
+        r"
+        SELECT
+            name AS path,
+            COALESCE(http_method, 'GET') AS method,
+            COUNT(*) AS request_count,
+            SUM(CASE WHEN {LONG_LIVED_STREAM} THEN 1 ELSE 0 END) AS stream_count,
+            COALESCE(AVG(CASE WHEN NOT {LONG_LIVED_STREAM} THEN duration_ms END), 0.0) AS avg_ms,
+            COALESCE(MAX(CASE WHEN NOT {LONG_LIVED_STREAM} THEN duration_ms END), 0.0) AS max_ms,
+            COALESCE(MIN(CASE WHEN NOT {LONG_LIVED_STREAM} THEN duration_ms END), 0.0) AS min_ms,
+            SUM(CASE WHEN status_code = 2 OR http_status_code >= 500 THEN 1 ELSE 0 END) AS error_count,
+            COUNT(*) OVER () AS total_routes
+        FROM spans
+        {ROUTE_FILTER}
+        GROUP BY name, COALESCE(http_method, 'GET')
+        ORDER BY request_count DESC
+        LIMIT $4
+        "
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .bind(since)
+        .bind(search)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?)
+}
+
+pub(super) fn route_db_roots_cte(in_paths: &str) -> String {
+    format!(
+        "roots AS (
+            SELECT trace_id, name AS path
+            FROM spans
+            WHERE parent_span_id IS NULL
+              AND ($1 IS NULL OR project_id = $1)
+              AND happened_at >= $2
+              AND NOT {LONG_LIVED_STREAM}
+              AND name {in_paths}
+        )"
+    )
 }
 
 #[cfg(test)]
