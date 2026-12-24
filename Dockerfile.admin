@@ -1,4 +1,4 @@
-FROM rust:1.99-alpine AS builder
+FROM rust:1.100-alpine AS builder
 
 RUN apk add --no-cache musl-dev
 
@@ -17,7 +17,7 @@ ARG FEATURES=sqlite
 RUN cargo build --release --workspace --no-default-features --features ${FEATURES}
 
 # Runtime image
-FROM alpine:3.23
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates curl
 

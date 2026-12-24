@@ -46,12 +46,8 @@ impl Endpoint {
             .with_instructions(INSTRUCTIONS)
             .with_logging()
             .with_circuit_breaker(ToolBreakerConfig {
-                failure_threshold: 5,
-                failure_window_secs: 60.0,
-                half_open_timeout_secs: 30.0,
-                success_threshold: 2,
                 call_timeout_secs: triage::BUDGET.as_secs_f64(),
-                max_concurrent_calls: ToolBreakerConfig::default().max_concurrent_calls,
+                ..ToolBreakerConfig::default()
             })
             .with_rate_limit(50.0, 100)?
             .with_session_rate_limit(10.0, 30)?

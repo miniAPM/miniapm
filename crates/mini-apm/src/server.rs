@@ -8,7 +8,7 @@ use rama::Layer;
 use rama::Service;
 use rama::conversion::FromRef;
 use rama::extensions::Extension;
-use rama::graceful::{Shutdown, WeakShutdownGuard};
+use rama::graceful::{Cause, Scope, WeakScope};
 use rama::http::grpc::service::opentelemetry::proto::collector::trace::v1::trace_service_server::TraceServiceServer;
 use rama::http::header::CONTENT_TYPE;
 use rama::http::layer::body_limit::BodyLimitLayer;
@@ -21,7 +21,6 @@ use rama::http::service::web::response::IntoResponse;
 use rama::http::service::web::{Router, response::Html};
 use rama::http::{HeaderValue, Request, Response, StatusCode};
 use rama::layer::AddInputExtensionLayer;
-use rama::rt::Executor;
 
 use crate::self_monitor::{SelfMonitor, SelfMonitorLayer};
 use crate::{DbPool, api, config::Config, jobs, models};
@@ -151,7 +150,7 @@ pub fn make_app(
 /// Request extension that resolves once shutdown starts, without holding
 /// it back, so endless responses such as SSE streams can end in time
 #[derive(Debug, Clone)]
-pub struct ShutdownSignal(pub WeakShutdownGuard);
+pub struct ShutdownSignal(pub WeakScope);
 
 impl Extension for ShutdownSignal {}
 
@@ -195,14 +194,13 @@ where
     Resp: IntoResponse + Send + 'static,
 {
     // Signals are handled below, once, for both HTTP and maintenance tasks.
-    let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
-    let graceful = Shutdown::new(signal);
+    let scope = Scope::new();
+    let running = scope.clone_weak();
 
-    let mut listener = graceful.spawn_task_fn(move |guard| async move {
-        let app = AddInputExtensionLayer::new(ShutdownSignal(guard.clone_weak())).into_layer(app);
-        let exec = Executor::graceful(guard);
+    let mut listener = scope.spawn_task(async move {
+        let app = AddInputExtensionLayer::new(ShutdownSignal(running.clone())).into_layer(app);
 
-        HttpServer::auto(exec)
+        HttpServer::auto(running)
             .listen(&addr, app)
             .await
             .map_err(|error| anyhow::anyhow!("HTTP listener on {addr} failed: {error}"))
@@ -211,23 +209,20 @@ where
     // A failed listener must not leave a headless collector running jobs.
     let (listener_result, signal_result) = tokio::select! {
         result = &mut listener => (Some(match result {
-            Ok(Err(error)) => Err(error),
-            Ok(Ok(())) => Err(anyhow::anyhow!("HTTP listener stopped unexpectedly")),
+            Ok(Some(Err(error))) => Err(error),
+            Ok(Some(Ok(())) | None) => Err(anyhow::anyhow!("HTTP listener stopped unexpectedly")),
             Err(error) => Err(anyhow::anyhow!("HTTP listener task failed: {error}")),
         }), Ok(())),
         result = stop => (None, result.context("Shutdown signal failed")),
     };
 
-    if shutdown.send(()).is_err() {
-        tracing::warn!("HTTP shutdown signal receiver already closed");
-    }
     // A failed listener or signal source requires immediate cleanup.
     let grace = if listener_result.is_some() || signal_result.is_err() {
         Duration::ZERO
     } else {
         Duration::from_secs(30)
     };
-    let drained = drain(graceful, jobs, grace).await;
+    let drained = drain(scope, jobs, grace).await;
     let served = if let Some(result) = listener_result {
         result
     } else {
@@ -235,7 +230,8 @@ where
         // also handles the small race between guard release and task completion.
         listener.abort();
         match listener.await {
-            Ok(result) => result,
+            Ok(Some(result)) => result,
+            Ok(None) => Ok(()),
             Err(error) if error.is_cancelled() => Ok(()),
             Err(error) => Err(anyhow::anyhow!("HTTP listener task failed: {error}")),
         }
@@ -276,22 +272,28 @@ async fn shutdown_signal() -> anyhow::Result<()> {
 }
 
 pub(crate) async fn drain(
-    graceful: Shutdown,
+    scope: Scope,
     jobs: Option<jobs::Jobs>,
     grace: Duration,
 ) -> anyhow::Result<()> {
+    scope.cancel(Cause::Signal);
     if let Some(jobs) = &jobs {
         jobs.stop();
     }
     // Both drains run even if HTTP times out; never detach maintenance jobs on
     // an early error. Their grace runs concurrently, not after HTTP's grace.
-    let (http, ()) = tokio::join!(graceful.shutdown_with_limit(grace), async move {
+    let connections = scope.clone_weak();
+    let (http, ()) = tokio::join!(tokio::time::timeout(grace, scope.join()), async move {
         if let Some(jobs) = jobs {
             jobs.shutdown(grace).await;
         }
     });
-    http.map(|_| ())
-        .map_err(|e| anyhow::anyhow!("Graceful shutdown failed: {e:?}"))
+    let Ok(joined) = http else {
+        connections.abort(Cause::GraceElapsed);
+        anyhow::bail!("Graceful shutdown timed out after {grace:?}");
+    };
+    joined.context("Graceful shutdown failed")?;
+    Ok(())
 }
 
 #[cfg(test)]

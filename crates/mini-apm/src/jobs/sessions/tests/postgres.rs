@@ -39,13 +39,12 @@ async fn cleanup_recovers_or_stops_for_classified_database_errors() -> anyhow::R
         let result = delete_with_retry(&pool, cutoff, |_| std::future::ready(())).await;
         if deleted == 1 {
             let outcome = result?;
-            assert_eq!(outcome.into_inner(), 1);
+            assert_eq!(outcome.deleted, 1);
             assert_eq!(tokens(&pool).await?, ["active", "boundary"]);
         } else {
             let error = result.unwrap_err();
             assert_eq!(
                 error
-                    .cause()
                     .as_database_error()
                     .and_then(sqlx::error::DatabaseError::code),
                 Some(code.into()),

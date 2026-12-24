@@ -13,12 +13,12 @@ fn validates_budget_bounds() {
 
 #[test]
 fn transport_refusals_are_retryable() {
-    for (delay, expected) in [(0.0, "1"), (0.1, "1"), (1.01, "2")] {
-        let response = refusal(Transport::Http, Refusal::Rate(delay));
+    for (delay, expected) in [(0, "1"), (100, "1"), (1_010, "2")] {
+        let response = refusal(Transport::Http, Refusal::Rate(Duration::from_millis(delay)));
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()["retry-after"], expected);
     }
-    let response = refusal(Transport::Grpc, Refusal::Rate(0.5));
+    let response = refusal(Transport::Grpc, Refusal::Rate(Duration::from_millis(500)));
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["grpc-status"], "14");
     assert_eq!(response.headers()["content-type"], "application/grpc");

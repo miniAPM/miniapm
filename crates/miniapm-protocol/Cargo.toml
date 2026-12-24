@@ -16,7 +16,7 @@ include = ["src/lib.rs", "README.md"]
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "serde"] }
 
 [lints]
 workspace = true

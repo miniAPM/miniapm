@@ -180,7 +180,7 @@ fn client_rate_key(req: &Request) -> Result<Option<IpAddr>, BoxError> {
     let Some(peer) = req
         .extensions()
         .get_ref::<SocketInfo>()
-        .map(|info| info.peer_addr().ip_addr.to_canonical())
+        .map(|info| info.peer_addr().ip_addr().to_canonical())
     else {
         return Ok(None);
     };

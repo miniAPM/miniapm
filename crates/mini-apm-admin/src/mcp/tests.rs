@@ -333,7 +333,7 @@ async fn tools_and_resources_read_and_triage_the_collected_data() {
 #[tokio::test]
 async fn event_streams_end_on_revocation_and_shutdown() {
     use mini_apm::server::ShutdownSignal;
-    use rama::graceful::Shutdown;
+    use rama::graceful::{Cause, Scope};
 
     let f = fixture().await;
     let app = make_app(f.pool.clone()).unwrap();
@@ -344,13 +344,11 @@ async fn event_streams_end_on_revocation_and_shutdown() {
     };
 
     let client = Client::connect(app.clone(), f.secret.clone()).await;
-    let (trigger, signal) = tokio::sync::oneshot::channel::<()>();
-    let shutdown = Shutdown::new(signal);
+    let scope = Scope::new();
     let req = client.sse();
-    req.extensions()
-        .insert(ShutdownSignal(shutdown.guard_weak()));
+    req.extensions().insert(ShutdownSignal(scope.clone_weak()));
     let stream = app.serve(req).await.unwrap();
-    trigger.send(()).unwrap();
+    scope.cancel(Cause::Signal);
     ended(stream).await;
 
     let client = Client::connect(app.clone(), f.secret).await;

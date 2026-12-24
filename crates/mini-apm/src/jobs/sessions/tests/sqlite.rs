@@ -39,7 +39,7 @@ async fn busy_cleanup_recovers_without_deleting_the_cutoff_boundary() -> anyhow:
         }
     })
     .await?;
-    assert_eq!(outcome.into_inner(), 1);
+    assert_eq!(outcome.deleted, 1);
     assert_eq!(tokens(&pool).await?, ["active", "boundary"]);
     pool.close().await;
     Ok(())
@@ -53,7 +53,7 @@ async fn persistent_contention_preserves_sessions() -> anyhow::Result<()> {
     let error = delete_with_retry(&pool, cutoff, |_| std::future::ready(()))
         .await
         .unwrap_err();
-    assert!(retryable(error.cause()));
+    assert!(retryable(&error));
     blocker.rollback().await?;
     assert_eq!(tokens(&pool).await?, ["active", "boundary", "expired"]);
     pool.close().await;
@@ -73,7 +73,7 @@ async fn permanent_storage_failure_preserves_sessions() -> anyhow::Result<()> {
     let error = delete_with_retry(&pool, cutoff, |_| std::future::ready(()))
         .await
         .unwrap_err();
-    assert!(!retryable(error.cause()));
+    assert!(!retryable(&error));
     assert_eq!(tokens(&pool).await?, ["active", "boundary", "expired"]);
     Ok(())
 }

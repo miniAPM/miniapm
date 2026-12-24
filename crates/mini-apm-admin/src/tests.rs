@@ -242,7 +242,7 @@ async fn test_dashboard_marks_deploys_on_their_chart_hour() {
 #[tokio::test]
 async fn test_dashboard_streams_live_patches_until_shutdown() {
     use mini_apm::server::ShutdownSignal;
-    use rama::graceful::Shutdown;
+    use rama::graceful::{Cause, Scope};
     use rama::http::body::util::BodyExt;
 
     let app = app().await;
@@ -255,11 +255,9 @@ async fn test_dashboard_streams_live_patches_until_shutdown() {
         .unwrap();
     assert_eq!(script.status(), StatusCode::OK);
 
-    let (trigger, signal) = tokio::sync::oneshot::channel::<()>();
-    let shutdown = Shutdown::new(signal);
+    let scope = Scope::new();
     let req = request("/dashboard/live", "203.0.113.1", None);
-    req.extensions()
-        .insert(ShutdownSignal(shutdown.guard_weak()));
+    req.extensions().insert(ShutdownSignal(scope.clone_weak()));
     let res = app.serve(req).await.unwrap();
     assert_eq!(res.headers()["content-type"], "text/event-stream");
 
@@ -273,7 +271,7 @@ async fn test_dashboard_streams_live_patches_until_shutdown() {
         "{event}"
     );
 
-    trigger.send(()).unwrap();
+    scope.cancel(Cause::Signal);
     let rest = tokio::time::timeout(Duration::from_secs(5), body.collect()).await;
     assert!(rest.unwrap().unwrap().to_bytes().is_empty());
 }

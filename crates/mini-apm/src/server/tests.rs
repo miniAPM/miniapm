@@ -236,7 +236,7 @@ async fn test_collector_routes() {
         (
             Some(valid.as_str()),
             oversized.as_str(),
-            StatusCode::BAD_REQUEST,
+            StatusCode::PAYLOAD_TOO_LARGE,
         ),
     ] {
         let res = app.serve(post_error(auth, message)).await.unwrap();
@@ -741,7 +741,11 @@ async fn ingest_decompresses_bodies_within_the_size_limit() -> anyhow::Result<()
 
     for (encoding, body, expected) in [
         ("gzip", gzip(error.as_bytes())?, StatusCode::ACCEPTED),
-        ("gzip", gzip(bomb.as_bytes())?, StatusCode::BAD_REQUEST),
+        (
+            "gzip",
+            gzip(bomb.as_bytes())?,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
         (
             "compress",
             error.clone().into_bytes(),

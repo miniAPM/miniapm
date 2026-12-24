@@ -1,5 +1,5 @@
 use super::*;
-use rama::graceful::Shutdown;
+use rama::graceful::Scope;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
@@ -96,8 +96,8 @@ async fn http_timeout_still_cancels_and_joins_the_running_job() -> anyhow::Resul
         }
     });
     tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
-    let http = Shutdown::no_signal();
-    let connection = http.guard(); // Deliberately prevent HTTP from draining.
+    let http = Scope::new();
+    let connection = http.clone(); // Deliberately prevent HTTP from draining.
     let result = crate::server::drain(http, Some(jobs), Duration::ZERO).await;
     assert!(result.is_err());
     drop(connection);

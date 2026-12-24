@@ -1,13 +1,16 @@
 //! Process-local admission, after authentication and before reading ingestion bodies.
 
+use std::hash::RandomState;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use rama::Service;
 use rama::extensions::ExtensionsRef;
 use rama::http::service::web::response::IntoResponse;
 use rama::http::{Request, Response, StatusCode};
-use throttle_machines::{GcraParams, KeyedGcra};
+use throttle_machines::{GcraPolicy, KeyedGcra};
 use tokio::sync::Semaphore;
 
 use super::ProjectContext;
@@ -15,8 +18,8 @@ use super::ProjectContext;
 /// Validated per-project, per-collector request budget.
 #[derive(Clone, Debug)]
 pub struct AdmissionConfig {
-    params: GcraParams,
-    max_keys_per_shard: usize,
+    policy: GcraPolicy,
+    max_keys_per_shard: NonZeroUsize,
 }
 
 impl AdmissionConfig {
@@ -33,11 +36,22 @@ impl AdmissionConfig {
             (1..=65_536).contains(&max_keys_per_shard),
             "INGEST_MAX_KEYS_PER_SHARD must be between 1 and 65536"
         );
+        let interval = Duration::from_secs_f64(rate.recip());
         Ok(Self {
-            params: GcraParams::from_rate(rate, burst),
-            max_keys_per_shard,
+            policy: GcraPolicy::new(interval, interval * (burst - 1))
+                .context("INGEST_REQUESTS_PER_SECOND and INGEST_BURST are out of range")?,
+            max_keys_per_shard: NonZeroUsize::new(max_keys_per_shard)
+                .context("INGEST_MAX_KEYS_PER_SHARD must not be zero")?,
         })
     }
+}
+
+const SHARDS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
+#[derive(Debug)]
+struct Limiter {
+    keys: KeyedGcra<i64>,
+    epoch: Instant,
 }
 
 /// Maximum simultaneous ingestion handlers in one collector (not a queue).
@@ -58,7 +72,7 @@ impl InFlightLimit {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Admission {
-    limiter: Option<Arc<KeyedGcra<i64>>>,
+    limiter: Option<Arc<Limiter>>,
     capacity: Option<Arc<Semaphore>>,
 }
 
@@ -66,9 +80,15 @@ impl Admission {
     pub(crate) fn new(config: Option<&AdmissionConfig>, in_flight: Option<InFlightLimit>) -> Self {
         Self {
             limiter: config.map(|config| {
-                Arc::new(
-                    KeyedGcra::new(config.params).max_keys_per_shard(config.max_keys_per_shard),
-                )
+                Arc::new(Limiter {
+                    keys: KeyedGcra::with_hasher(
+                        config.policy,
+                        SHARDS,
+                        config.max_keys_per_shard,
+                        RandomState::new(),
+                    ),
+                    epoch: Instant::now(),
+                })
             }),
             capacity: in_flight.map(|limit| Arc::new(Semaphore::new(limit.0))),
         }
@@ -123,9 +143,11 @@ where
             else {
                 return Ok(StatusCode::UNAUTHORIZED.into_response());
             };
-            let decision = limiter.check(&project_id);
-            if !decision.allowed {
-                return Ok(refusal(self.transport, Refusal::Rate(decision.retry_after)));
+            if let Err((_, retry_after)) = limiter
+                .keys
+                .check_with_retry_after(&project_id, limiter.epoch.elapsed())
+            {
+                return Ok(refusal(self.transport, Refusal::Rate(retry_after)));
             }
         }
         self.inner.serve(req).await
@@ -135,14 +157,14 @@ where
 #[derive(Clone, Copy, Debug)]
 enum Refusal {
     Capacity,
-    Rate(f64),
+    Rate(Duration),
 }
 
 fn refusal(transport: Transport, reason: Refusal) -> Response {
     let (status, retry_after, message) = match reason {
         Refusal::Capacity => (
             StatusCode::SERVICE_UNAVAILABLE,
-            1.0,
+            Duration::from_secs(1),
             "Ingestion concurrency limit reached",
         ),
         Refusal::Rate(delay) => (
@@ -153,8 +175,10 @@ fn refusal(transport: Transport, reason: Refusal) -> Response {
     };
     match transport {
         Transport::Http => {
-            // The validated bounds keep the library's finite retry hint representable.
-            let seconds = Duration::from_secs_f64(retry_after.ceil().max(1.0)).as_secs();
+            let seconds = retry_after
+                .as_secs()
+                .saturating_add(u64::from(retry_after.subsec_nanos() > 0))
+                .max(1);
             (status, [("retry-after", seconds.to_string())], message).into_response()
         }
         Transport::Grpc => rama::http::grpc::Status::unavailable(message)

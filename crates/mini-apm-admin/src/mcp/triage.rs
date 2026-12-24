@@ -84,8 +84,7 @@ fn question(board: &Value) -> String {
     let error = &report["error"];
     let allowed: Vec<&str> = report["allowed_actions"]
         .as_array()
-        .map(|actions| actions.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+        .map_or_default(|actions| actions.iter().filter_map(Value::as_str).collect());
     format!(
         "{}: {}\nStatus {}, seen {} times, last at {}.\nAssessment: {}\nAllowed changes: {}.",
         text(&error["exception_class"]),
@@ -102,16 +101,13 @@ fn assessment_prompt(board: &Value) -> String {
     let report = &board["error"];
     let error = &report["error"];
     let occurrence = &report["occurrences"][0];
-    let backtrace: Vec<&str> = occurrence["backtrace"]
-        .as_array()
-        .map(|lines| {
-            lines
-                .iter()
-                .filter_map(Value::as_str)
-                .take(BACKTRACE_LINES)
-                .collect()
-        })
-        .unwrap_or_default();
+    let backtrace: Vec<&str> = occurrence["backtrace"].as_array().map_or_default(|lines| {
+        lines
+            .iter()
+            .filter_map(Value::as_str)
+            .take(BACKTRACE_LINES)
+            .collect()
+    });
     let source = &occurrence["source_context"];
     format!(
         "{}: {}\nStatus {}, {} occurrences between {} and {}.\n\nBacktrace:\n{}\n\nFailing line {}:{}: {}",

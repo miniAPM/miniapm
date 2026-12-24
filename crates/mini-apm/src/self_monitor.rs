@@ -240,8 +240,7 @@ impl QueryLog {
     fn take(&self) -> Vec<Query> {
         self.0
             .lock()
-            .map(|mut queries| std::mem::take(&mut *queries))
-            .unwrap_or_default()
+            .map_or_default(|mut queries| std::mem::take(&mut *queries))
     }
 }
 
