@@ -28,110 +28,9 @@ period={{ period|urlencode }}&sort={{ sort|urlencode }}{% if !status.is_empty() 
 <div class="card chart-card" style="margin-bottom: 1.5rem;">
     <h3>Error Occurrences (24h)</h3>
     <div class="chart-container" id="error-trend-chart">
-        <canvas id="errorTrendCanvas"></canvas>
+        <div id="errorTrendChart" class="cs-chart-host"></div>
     </div>
 </div>
-<script>
-(function() {
-    const data = {{ hourly_errors|json|safe }};
-
-    const dangerColor = getComputedStyle(document.documentElement).getPropertyValue('--danger').trim() || '#e74c3c';
-    const textMuted = getComputedStyle(document.documentElement).getPropertyValue('--text-muted').trim() || '#8b95a8';
-    const bgColor = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || '#1a1f2e';
-
-    function drawChart() {
-        const canvas = document.getElementById('errorTrendCanvas');
-        if (!canvas || data.length === 0) return;
-
-        const ctx = canvas.getContext('2d');
-        const dpr = window.devicePixelRatio || 1;
-        const rect = canvas.parentElement.getBoundingClientRect();
-
-        canvas.width = rect.width * dpr;
-        canvas.height = rect.height * dpr;
-        canvas.style.width = rect.width + 'px';
-        canvas.style.height = rect.height + 'px';
-        ctx.scale(dpr, dpr);
-
-        const width = rect.width;
-        const height = rect.height;
-        const padding = { top: 10, right: 10, bottom: 25, left: 35 };
-        const chartWidth = width - padding.left - padding.right;
-        const chartHeight = height - padding.top - padding.bottom;
-
-        const values = data.map(d => d.count);
-        const maxVal = Math.max(...values, 1);
-        const stepX = chartWidth / (values.length - 1 || 1);
-
-        // Clear and draw
-        ctx.clearRect(0, 0, width, height);
-
-        // Draw grid lines
-        ctx.strokeStyle = bgColor;
-        ctx.lineWidth = 1;
-        for (let i = 0; i <= 4; i++) {
-            const y = padding.top + (chartHeight / 4) * i;
-            ctx.beginPath();
-            ctx.moveTo(padding.left, y);
-            ctx.lineTo(width - padding.right, y);
-            ctx.stroke();
-        }
-
-        // Draw line
-        ctx.strokeStyle = dangerColor;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        values.forEach((val, i) => {
-            const x = padding.left + i * stepX;
-            const y = padding.top + chartHeight - (val / maxVal) * chartHeight;
-            if (i === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
-
-        // Draw area fill
-        ctx.fillStyle = dangerColor + '20';
-        ctx.beginPath();
-        ctx.moveTo(padding.left, padding.top + chartHeight);
-        values.forEach((val, i) => {
-            const x = padding.left + i * stepX;
-            const y = padding.top + chartHeight - (val / maxVal) * chartHeight;
-            ctx.lineTo(x, y);
-        });
-        ctx.lineTo(padding.left + (values.length - 1) * stepX, padding.top + chartHeight);
-        ctx.closePath();
-        ctx.fill();
-
-        // Draw Y axis labels
-        ctx.fillStyle = textMuted;
-        ctx.font = '10px -apple-system, BlinkMacSystemFont, sans-serif';
-        ctx.textAlign = 'right';
-        for (let i = 0; i <= 4; i++) {
-            const val = Math.round(maxVal * (4 - i) / 4);
-            const y = padding.top + (chartHeight / 4) * i + 3;
-            ctx.fillText(val.toString(), padding.left - 5, y);
-        }
-
-        // Draw X axis labels
-        ctx.textAlign = 'center';
-        const labelStep = Math.ceil(data.length / 6);
-        data.forEach((d, i) => {
-            if (i % labelStep === 0 || i === data.length - 1) {
-                const x = padding.left + i * stepX;
-                // Extract just the hour from "2026-01-04 01:00" format
-                const hour = d.hour.split(' ')[1] || d.hour;
-                ctx.fillText(hour, x, height - 5);
-            }
-        });
-    }
-
-    drawChart();
-    window.addEventListener('resize', drawChart);
-
-    const observer = new MutationObserver(() => setTimeout(drawChart, 50));
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-})();
-</script>
 {% endif %}
 
 <div class="filter-bar">
@@ -220,5 +119,13 @@ period={{ period|urlencode }}&sort={{ sort|urlencode }}{% if !status.is_empty() 
     {% endif %}
 </div>
 {% endif %}
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if !hourly_errors.is_empty() %}
+<script src="/static/cleospark.min.js"></script>
+<script src="/static/charts.js"></script>
+<script>window.mountErrorTrendChart('errorTrendChart', {{ hourly_errors|json|safe }});</script>
 {% endif %}
 {% endblock %}

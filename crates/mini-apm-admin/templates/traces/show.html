@@ -36,7 +36,7 @@
 
 <div class="card">
     <h2>Waterfall</h2>
-    <div class="waterfall">
+    <div id="trace-waterfall" class="waterfall">
         {% for span in t.spans %}
         <div class="waterfall-row" style="--depth: {{ span.depth }};">
             <div class="waterfall-label">
@@ -187,4 +187,12 @@ document.querySelectorAll('.status-code[data-code]').forEach(el => {
 <h1>Trace not found</h1>
 <p><a href="/traces">Back to traces</a></p>
 {% endmatch %}
+{% endblock %}
+
+{% block scripts %}
+{% if let Some(t) = trace %}
+<script src="/static/cleospark.min.js"></script>
+<script src="/static/charts.js"></script>
+<script>window.mountTraceWaterfall('trace-waterfall', {{ t.spans|json|safe }}, {{ t.total_duration_ms }});</script>
+{% endif %}
 {% endblock %}

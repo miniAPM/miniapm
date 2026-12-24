@@ -1,9 +1,9 @@
-{% macro chart(title, canvas) -%}
+{% macro chart(title, chart_id) -%}
 <section class="card chart-card">
     <h2>{{ title }}</h2>
     <div class="chart-container">
         <div class="chart-empty" data-show="$_idle"{% if requests_24h > 0 %} style="display: none"{% endif %}>No data yet</div>
-        <canvas id="{{ canvas }}" data-show="!$_idle"{% if requests_24h == 0 %} style="display: none"{% endif %}></canvas>
+        <div id="{{ chart_id }}" class="cs-chart-host" data-show="!$_idle"{% if requests_24h == 0 %} style="display: none"{% endif %}></div>
     </div>
 </section>
 {%- endmacro -%}
@@ -52,8 +52,8 @@
     {% endif %}
 
     <div class="grid-2" data-ignore-morph data-effect="drawDashboardCharts($_hourly, $_deploys)">
-        {% call chart("Traffic (24h)", "trafficCanvas") %}{% endcall %}
-        {% call chart("Avg Latency (24h)", "latencyCanvas") %}{% endcall %}
+        {% call chart("Traffic (24h)", "trafficChart") %}{% endcall %}
+        {% call chart("Avg Latency (24h)", "latencyChart") %}{% endcall %}
     </div>
 
     <div class="grid-2">
