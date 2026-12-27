@@ -36,6 +36,8 @@ async fn test_health_and_not_found() {
     for (uri, expected) in [
         ("/health", StatusCode::OK),
         ("/static/style.css", StatusCode::OK),
+        ("/static/cleospark.min.js", StatusCode::OK),
+        ("/static/charts.js", StatusCode::OK),
         ("/static/images/logo.png", StatusCode::OK),
         ("/static/missing.css", StatusCode::NOT_FOUND),
         ("/nope", StatusCode::NOT_FOUND),
@@ -313,5 +315,67 @@ async fn test_error_page_offers_only_allowed_status_changes() {
                 "{label} {status}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn test_cleospark_chart_assets_load_only_on_chart_pages() {
+    use mini_apm::models::{error, project};
+    use mini_apm::time::Stamp;
+
+    let pool = mini_apm::db::test_pool().await;
+    let project = project::ensure_default_project(&pool).await.unwrap();
+    let at = Stamp::now();
+    sqlx::query(
+        "INSERT INTO spans (project_id, trace_id, span_id, start_time_unix_nano,
+            end_time_unix_nano, duration_ms, name, span_category, root_span_type, happened_at)
+         VALUES ($1, 'trace-cs', 'span-root', 0, 10000000, 10.0, 'GET /health', 'http_server', 'web', $2)",
+    )
+    .bind(project.id)
+    .bind(at)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let incoming = error::IncomingError {
+        exception_class: "ChartTestError".into(),
+        message: "boom".into(),
+        backtrace: vec![],
+        fingerprint: "fp-chart-test".into(),
+        request_id: None,
+        user_id: None,
+        params: None,
+        timestamp: None,
+        source_context: None,
+    };
+    let error_id = error::insert(&pool, &incoming, Some(project.id))
+        .await
+        .unwrap();
+    let app = make_app(pool).unwrap();
+
+    // Chart pages load CleoSpark + charts.js and contain no raw <canvas> elements
+    for (uri, marker) in [
+        ("/", r#"id="trafficChart""#),
+        ("/errors", r#"id="errorTrendChart""#),
+        (&format!("/errors/{error_id}"), r#"id="errorSparkline""#),
+        (
+            "/traces/trace-cs",
+            "window.mountTraceWaterfall('trace-waterfall'",
+        ),
+    ] {
+        let page = html(&app, uri).await;
+        assert!(page.contains(r#"src="/static/cleospark.min.js""#), "{uri}");
+        assert!(page.contains(r#"src="/static/charts.js""#), "{uri}");
+        assert!(page.contains(marker), "{uri} missing {marker}");
+        assert!(
+            !page.contains("<canvas"),
+            "{uri} still renders raw <canvas>"
+        );
+    }
+
+    // Non-chart pages do not load chart scripts
+    for uri in ["/traces", "/performance", "/deploys"] {
+        let page = html(&app, uri).await;
+        assert!(!page.contains("/static/cleospark.min.js"), "{uri}");
     }
 }

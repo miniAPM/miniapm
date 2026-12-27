@@ -30,7 +30,8 @@
         {% if !trend_24h.is_empty() %}
         <span class="error-sparkline-container">
             <span class="sparkline-label">24h:</span>
-            <canvas id="errorSparkline" width="100" height="24"></canvas>
+            <span id="errorSparkline" class="cs-spark-host"></span>
+            <span id="errorSparklineReadout" class="cs-spark-readout" aria-live="polite"></span>
         </span>
         {% endif %}
     </div>
@@ -55,58 +56,6 @@
         {% endif %}
     </div>
 </div>
-
-{% if !trend_24h.is_empty() %}
-<script>
-(function() {
-    const data = {{ trend_24h|json|safe }};
-    const canvas = document.getElementById('errorSparkline');
-    if (!canvas || data.length === 0) return;
-
-    const ctx = canvas.getContext('2d');
-    const dpr = window.devicePixelRatio || 1;
-    const width = 100;
-    const height = 24;
-
-    canvas.width = width * dpr;
-    canvas.height = height * dpr;
-    canvas.style.width = width + 'px';
-    canvas.style.height = height + 'px';
-    ctx.scale(dpr, dpr);
-
-    const dangerColor = getComputedStyle(document.documentElement).getPropertyValue('--danger').trim() || '#e74c3c';
-    const maxVal = Math.max(...data, 1);
-    const stepX = width / (data.length - 1 || 1);
-    const padding = 2;
-    const chartHeight = height - padding * 2;
-
-    // Draw area fill
-    ctx.fillStyle = dangerColor + '30';
-    ctx.beginPath();
-    ctx.moveTo(0, height - padding);
-    data.forEach((val, i) => {
-        const x = i * stepX;
-        const y = padding + chartHeight - (val / maxVal) * chartHeight;
-        ctx.lineTo(x, y);
-    });
-    ctx.lineTo(width, height - padding);
-    ctx.closePath();
-    ctx.fill();
-
-    // Draw line
-    ctx.strokeStyle = dangerColor;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    data.forEach((val, i) => {
-        const x = i * stepX;
-        const y = padding + chartHeight - (val / maxVal) * chartHeight;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-})();
-</script>
-{% endif %}
 
 <div class="card">
     <h2>Message</h2>
@@ -163,4 +112,12 @@
 <h1>Error not found</h1>
 <p><a href="/errors">Back to errors</a></p>
 {% endmatch %}
+{% endblock %}
+
+{% block scripts %}
+{% if !trend_24h.is_empty() %}
+<script src="/static/cleospark.min.js"></script>
+<script src="/static/charts.js"></script>
+<script>window.mountErrorSparkline('errorSparkline', 'errorSparklineReadout', {{ trend_24h|json|safe }});</script>
+{% endif %}
 {% endblock %}
